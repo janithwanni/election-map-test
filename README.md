@@ -17,6 +17,14 @@ The generated files in `static/data/` are small (about 2 MB in total). Commit th
 
 ## Features
 
+**Results by: Districts · Suburbs · Booths.** The switch at the top changes both the map colouring and the side panel. The choice is kept in the URL (`/district/brunswick?view=booths`).
+
+| View | Map | Panel |
+|---|---|---|
+| **Districts** | Districts coloured by winner and 2CP margin | District 2CP, first preferences, full preference distribution, suburb list |
+| **Suburbs** | Suburb pieces coloured by their election-day booth totals | Selected suburb card, results-by-suburb list, then the district result |
+| **Booths** | Every voting centre as a diamond sized by votes and coloured by leader | Selected booth card (2CP and first preferences per candidate), booth list, then the district result |
+
 - **Districts coloured by result:** hue is the winning party, and depth is the winner's two-candidate-preferred (2CP) share, from 50% (pale) to 75%+ (full colour).
 - **Suburbs within districts:** each locality is intersected with each district. A suburb split between districts appears in each one, clipped, with the share of its area that falls in each.
 - **District panel:**
@@ -24,11 +32,26 @@ The generated files in `static/data/` are small (about 2 MB in total). Commit th
   - First preferences.
   - Every count of the preference distribution. A thin bar on each count shows where the excluded candidate's ballots flowed.
   - The suburb list, plus a table view of the counts.
-- **Train lines and stations:** metro lines are solid and V/Line lines dashed, drawn in neutral ink so they never read as a party colour. V/Line stations show at every zoom; metro stations appear once you zoom in. This is the *current* network from Department of Transport open data, not the 2022 one.
+- **Train lines and stations:** metro lines are solid and V/Line lines dashed, drawn in neutral ink so they never read as a party colour. Stations are train-badge icons: dark for metro, purple for V/Line. V/Line stations show at every zoom; metro stations appear once you zoom in. This is the *current* network from Department of Transport open data, not the 2022 one.
 - **Results by suburb:** set "Colour by" to *Suburb (election-day booths)*, or open a district's *Results by suburb* list, or pick a suburb. Each election-day voting centre is placed in the suburb it sits in, and its counts are added up per **suburb piece** (suburb ∩ district). The panel's suburb card shows each district's 2CP at those booths, a booth-by-booth list, and first preferences by party summed across the whole suburb. Booth markers (diamonds) can be switched on as a separate layer.
 - **Search** by suburb or district. Picking a suburb highlights it and opens the district that holds most of it.
 - **Linkable views:** `/district/<slug>`, for example `/district/brunswick`.
+- **Mobile-friendly:** stacked toolbar, an Options drawer, a collapsible legend, pinch-zoom, and tap for station or line names. District details open in a bottom sheet you can expand; the map centres the selected district above it.
 - Metro Melbourne quick zoom, a "show all suburbs" toggle, Esc to deselect, and light and dark themes.
+
+## Deploying to Cloudflare
+
+The site builds to static files (`build/`), served by a Cloudflare Worker with static assets (`wrangler.jsonc`):
+
+```sh
+npx wrangler login    # once
+npm run deploy        # vite build + wrangler deploy
+npm run cf:preview    # run the production build locally under the Cloudflare runtime
+```
+
+- **Routing:** `not_found_handling: "single-page-application"` serves `index.html` for client-side routes like `/district/brunswick`.
+- **Caching:** `static/_headers` caches hashed `_app/immutable/*` files for a year and `/data/*.json` for a day.
+- **Builds from Git** (Workers Builds or Pages): build command `npm run build`, output directory `build`, Node 22 (`.node-version`). The generated `static/data/*.json` files are committed, so CI doesn't need the 600 MB raw downloads or GDAL.
 
 ## Data pipeline
 

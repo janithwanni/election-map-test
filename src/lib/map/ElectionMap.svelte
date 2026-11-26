@@ -1,5 +1,6 @@
 <script lang="ts" module>
-	export type ColorMode = 'district' | 'suburb' | 'none';
+	/** What the map is colouring: districts (final results), suburbs (booth totals) or individual booths */
+	export type ResultsView = 'districts' | 'suburbs' | 'booths';
 </script>
 
 <script lang="ts">
@@ -9,31 +10,36 @@
 	import { select } from 'd3-selection';
 	import 'd3-transition';
 	import type { Booth, DistrictProps, ElectionData, StationProps, SuburbPieceProps } from '#lib/data/types.ts';
-	import { fmt, marginFill, partyColor, pieceFill, winnerOf } from '#lib/data/parties.ts';
+	import { fmt, marginFill, partyColor, pieceFill, shareFill, winnerOf } from '#lib/data/parties.ts';
 	import { pieceKey, tcpShares } from '#lib/data/booths.ts';
-
 
 	type Props = {
 		data: ElectionData;
 		selectedSlug: string | null;
 		highlightSuburb: string | null;
 		showAllSuburbs: boolean;
-		colorMode: ColorMode;
+		view: ResultsView;
 		showRail: boolean;
-		showBooths: boolean;
+		/** Index into data.booths */
+		selectedBooth: number | null;
+		/** Pixels covered at the bottom of the map (mobile bottom sheet); zooms centre above it */
+		bottomInset?: number;
 		onselectdistrict: (slug: string | null) => void;
 		onselectsuburb: (suburbId: string, districtSlug: string) => void;
+		onselectbooth: (index: number, districtSlug: string) => void;
 	};
 	let {
 		data,
 		selectedSlug,
 		highlightSuburb,
 		showAllSuburbs,
-		colorMode,
+		view,
 		showRail,
-		showBooths,
+		selectedBooth,
+		bottomInset = 0,
 		onselectdistrict,
-		onselectsuburb
+		onselectsuburb,
+		onselectbooth
 	}: Props = $props();
 
 	const MAX_ZOOM = 400;
@@ -121,12 +127,12 @@
 	);
 	const selectedShape = $derived(districtShapes.find((d) => d.p.slug === selectedSlug) ?? null);
 
-	// In suburb-results mode every piece is drawn (and filled); otherwise only those of interest
+	// In the suburbs view every piece is drawn (and filled); otherwise only those of interest
 	const visiblePieces = $derived(
 		pieces
 			.filter(
 				(s) =>
-					colorMode === 'suburb' ||
+					view === 'suburbs' ||
 					showAllSuburbs ||
 					(selected && s.p.district_id === selected.p.district_id) ||
 					(highlightSuburb && s.p.suburb_id === highlightSuburb)
@@ -137,7 +143,7 @@
 	);
 
 	function pieceFillFor(p: SuburbPieceProps) {
-		if (colorMode !== 'suburb') return 'transparent';
+		if (view !== 'suburbs') return 'transparent';
 		const slug = districtSlug(p.district_id);
 		return pieceFill(data.pieceResults.get(pieceKey(slug, p.suburb_id)), data.results[slug]);
 	}
@@ -148,31 +154,48 @@
 			? data.railLines.features.map((f, i) => ({ i, p: f.properties, d: zoomPath(f) ?? '' })).filter((r) => r.d)
 			: []
 	);
-	// Metro stations are too dense to show at state scale; V/Line stations always show
+	// Station icons: V/Line always; metro once zoomed in past state scale (they're dense in Melbourne).
+	// Icon size grows with zoom; names appear when there's room.
+	const stationSize = $derived(k >= 12 ? 18 : k >= 4 ? 15 : 12);
 	const stationPoints = $derived.by(() => {
 		if (!showRail || !width) return [];
 		return data.stations.features
-			.filter((f) => f.properties.kind !== 'metro' || k >= 3)
+			// On narrow screens wait until zoomed in a little before showing any station
+			.filter((f) => (f.properties.kind !== 'metro' ? k >= (width < 600 ? 1.8 : 1) : k >= 2))
 			.map((f, i) => {
 				const xy = transform.apply(projection(f.geometry.coordinates as [number, number])!);
-				return { i, p: f.properties, xy, label: k >= (f.properties.kind === 'regional' ? 4 : 14) };
+				return { i, p: f.properties, xy, label: k >= (f.properties.kind === 'regional' ? 3 : width < 600 ? 22 : 10) };
 			})
-			.filter((s) => s.xy[0] > -10 && s.xy[0] < width + 10 && s.xy[1] > -10 && s.xy[1] < height + 10);
+			.filter((s) => s.xy[0] > -20 && s.xy[0] < width + 20 && s.xy[1] > -20 && s.xy[1] < height + 20);
 	});
 
-	// ---- Booths (election-day voting centres) ----------------------------------------
+	// ---- Booths (election-day voting centres): only in the booths view ------------------
 	const boothPoints = $derived.by(() => {
-		if (!showBooths || !width || (k < 5 && !selected)) return [];
+		if (view !== 'booths' || !width) return [];
+		// Marker size ~ √votes so area tracks turnout; scaled up a little as you zoom in
+		const zoomBoost = Math.min(1.6, 0.8 + Math.log2(k) * 0.12);
 		return data.booths
 			.map((b, i) => {
 				// Colour by the selected district's count if the booth served it, else its first district
 				const r = b.results.find((x) => x.slug === selectedSlug) ?? b.results[0];
-				const lead = tcpShares(r.tcp)[0];
-				const cand = data.results[r.slug]?.candidates.find((c) => c.id === lead?.id);
+				const shares = tcpShares(r.tcp);
+				const votes = shares.reduce((a, x) => a + x.votes, 0);
+				const cand = data.results[r.slug]?.candidates.find((c) => c.id === shares[0]?.id);
 				const xy = transform.apply(projection([b.lon, b.lat])!);
-				return { i, b, xy, color: cand ? partyColor(cand.partyCode) : '#888' };
+				const size = Math.max(5, Math.min(16, Math.sqrt(votes) / 4)) * zoomBoost;
+				return {
+					i,
+					b,
+					r,
+					xy,
+					size,
+					color: cand ? shareFill(cand.partyCode, shares[0].pct) : '#888',
+					dim: !!selectedSlug && !b.results.some((x) => x.slug === selectedSlug)
+				};
 			})
-			.filter((s) => s.xy[0] > -10 && s.xy[0] < width + 10 && s.xy[1] > -10 && s.xy[1] < height + 10);
+			.filter((s) => s.xy[0] > -20 && s.xy[0] < width + 20 && s.xy[1] > -20 && s.xy[1] < height + 20)
+			// Draw the selected booth last (on top); small booths over big ones
+			.sort((a, b) => (a.i === selectedBooth ? 1 : b.i === selectedBooth ? -1 : b.size - a.size));
 	});
 
 	// One label per suburb per district (on its largest piece), only if it fits on screen
@@ -200,9 +223,10 @@
 
 	function zoomToBounds([[x0, y0], [x1, y1]]: [[number, number], [number, number]], pad = 0.82) {
 		if (!zoomBehavior || !width) return;
-		const scale = Math.min(MAX_ZOOM, pad / Math.max((x1 - x0) / width, (y1 - y0) / height));
+		const visibleHeight = Math.max(120, height - bottomInset);
+		const scale = Math.min(MAX_ZOOM, pad / Math.max((x1 - x0) / width, (y1 - y0) / visibleHeight));
 		const t = zoomIdentity
-			.translate(width / 2, height / 2)
+			.translate(width / 2, visibleHeight / 2)
 			.scale(scale)
 			.translate(-(x0 + x1) / 2, -(y0 + y1) / 2);
 		// First zoom (e.g. opening a /district/<slug> link) jumps straight there; later ones animate
@@ -231,6 +255,10 @@
 	onMount(() => {
 		zoomBehavior = d3zoom<SVGSVGElement, unknown>()
 			.scaleExtent([1, MAX_ZOOM])
+			.on('start', (e) => {
+				// A pan/pinch dismisses a tapped (sticky) tooltip on touch screens
+				if (e.sourceEvent?.type === 'touchstart' || e.sourceEvent?.type === 'pointerdown') hover = null;
+			})
 			.on('zoom', (e) => (transform = e.transform));
 		select(svgEl).call(zoomBehavior).on('dblclick.zoom', null);
 
@@ -245,6 +273,7 @@
 	// Zoom to the selected district whenever the selection (or map size) changes
 	$effect(() => {
 		if (!width || !zoomBehavior) return;
+		void bottomInset; // re-centre when the mobile sheet opens/closes
 		if (selected) zoomToBounds(selected.bounds);
 		else if (hasZoomed) resetZoom();
 	});
@@ -258,7 +287,7 @@
 		| { kind: 'booth'; b: Booth; x: number; y: number };
 	let hover = $state<Hover | null>(null);
 
-	function pointer(e: PointerEvent) {
+	function pointer(e: PointerEvent | MouseEvent) {
 		const r = container.getBoundingClientRect();
 		return { x: e.clientX - r.left, y: e.clientY - r.top };
 	}
@@ -280,7 +309,7 @@
 	const candidate = (slug: string, id: string) => data.results[slug]?.candidates.find((c) => c.id === id);
 
 	function fillFor(p: DistrictProps) {
-		return colorMode === 'district' ? marginFill(data.results[p.slug]) : 'var(--map-land)';
+		return view === 'districts' ? marginFill(data.results[p.slug]) : 'var(--map-land)';
 	}
 </script>
 
@@ -297,6 +326,19 @@
 			if (e.target === svgEl) onselectdistrict(null);
 		}}
 	>
+		<defs>
+			<!-- Train badge: rounded square with a white train-front glyph. Metro = dark, V/Line = purple -->
+			{#each [['icon-metro', 'var(--station-metro)'], ['icon-vline', 'var(--station-vline)']] as [id, bg] (id)}
+				<symbol {id} viewBox="0 0 16 16">
+					<rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3.5" fill={bg} stroke="#fff" stroke-width="1.5" />
+					<rect x="4" y="2.6" width="8" height="8.6" rx="2" fill="#fff" />
+					<rect x="5.2" y="4" width="5.6" height="3" rx="0.7" fill={bg} />
+					<circle cx="6" cy="9.3" r="0.85" fill={bg} />
+					<circle cx="10" cy="9.3" r="0.85" fill={bg} />
+					<path d="M5.6 11.2 4.3 13.6M10.4 11.2 11.7 13.6" stroke="#fff" stroke-width="1.3" stroke-linecap="round" />
+				</symbol>
+			{/each}
+		</defs>
 		<g>
 			<!-- District fills -->
 			<g class="districts">
@@ -311,13 +353,13 @@
 						onclick={() => onselectdistrict(d.p.slug)}
 						onkeydown={(e) => e.key === 'Enter' && onselectdistrict(d.p.slug)}
 						onpointermove={(e) => (hover = { kind: 'district', p: d.p, ...pointer(e) })}
-						onpointerleave={() => (hover = null)}
+						onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
 					/>
 				{/each}
 			</g>
 
 			<!-- Suburb pieces, clipped to their district -->
-			<g class="suburbs" class:on-color={colorMode !== 'none'} class:filled={colorMode === 'suburb'}>
+			<g class="suburbs" class:on-color={view !== 'booths'} class:filled={view === 'suburbs'}>
 				{#each visiblePieces as s (s.i)}
 					<path
 						d={s.d}
@@ -332,7 +374,7 @@
 						}}
 						onkeydown={(e) => e.key === 'Enter' && onselectsuburb(s.p.suburb_id, districtSlug(s.p.district_id))}
 						onpointermove={(e) => (hover = { kind: 'suburb', p: s.p, ...pointer(e) })}
-						onpointerleave={() => (hover = null)}
+						onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
 					/>
 				{/each}
 			</g>
@@ -347,7 +389,7 @@
 				{/if}
 			</g>
 
-			<!-- Train lines & stations (neutral ink so they never read as party colours) -->
+			<!-- Train lines (neutral ink so they never read as party colours) -->
 			{#if showRail}
 				<g class="rail">
 					{#each railShapes as r (r.i)}
@@ -360,39 +402,59 @@
 							role="img"
 							aria-label="{r.p.line} line"
 							onpointermove={(e) => (hover = { kind: 'rail', line: r.p.line, lineKind: r.p.kind, ...pointer(e) })}
-							onpointerleave={() => (hover = null)}
-						/>
-					{/each}
-					{#each stationPoints as st (st.i)}
-						<circle
-							class="station {st.p.kind}"
-							cx={st.xy[0]}
-							cy={st.xy[1]}
-							r={k >= 8 ? 4 : 3}
-							role="img"
-							aria-label="{st.p.name} station"
-							onpointermove={(e) => (hover = { kind: 'station', p: st.p, ...pointer(e) })}
-							onpointerleave={() => (hover = null)}
+							onclick={(e) => (hover = { kind: 'rail', line: r.p.line, lineKind: r.p.kind, ...pointer(e) })}
+							onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
 						/>
 					{/each}
 				</g>
 			{/if}
 
-			<!-- Election-day booths -->
+			<!-- Election-day booths (booths view): diamonds sized by votes, coloured by leader & margin -->
 			{#if boothPoints.length}
 				<g class="booths">
 					{#each boothPoints as bp (bp.i)}
 						<rect
-							x={bp.xy[0] - 4}
-							y={bp.xy[1] - 4}
-							width="8"
-							height="8"
+							x={bp.xy[0] - bp.size / 2}
+							y={bp.xy[1] - bp.size / 2}
+							width={bp.size}
+							height={bp.size}
 							transform="rotate(45 {bp.xy[0]} {bp.xy[1]})"
 							fill={bp.color}
-							role="img"
+							class:selected={bp.i === selectedBooth}
+							class:dim={bp.dim}
+							role="button"
+							tabindex="-1"
 							aria-label="{bp.b.name} voting centre"
+							onclick={(e) => {
+								e.stopPropagation();
+								onselectbooth(bp.i, bp.r.slug);
+							}}
+							onkeydown={(e) => e.key === 'Enter' && onselectbooth(bp.i, bp.r.slug)}
 							onpointermove={(e) => (hover = { kind: 'booth', b: bp.b, ...pointer(e) })}
-							onpointerleave={() => (hover = null)}
+							onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
+						/>
+					{/each}
+				</g>
+			{/if}
+
+			<!-- Station icons on top of everything except labels -->
+			{#if stationPoints.length}
+				<g class="stations">
+					{#each stationPoints as st (st.i)}
+						<use
+							href={st.p.kind === 'metro' ? '#icon-metro' : '#icon-vline'}
+							x={st.xy[0] - stationSize / 2}
+							y={st.xy[1] - stationSize / 2}
+							width={stationSize}
+							height={stationSize}
+							role="img"
+							aria-label="{st.p.name} station"
+							onpointermove={(e) => (hover = { kind: 'station', p: st.p, ...pointer(e) })}
+							onclick={(e) => {
+								e.stopPropagation();
+								hover = { kind: 'station', p: st.p, ...pointer(e) };
+							}}
+							onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
 						/>
 					{/each}
 				</g>
@@ -409,14 +471,18 @@
 					</text>
 				{/each}
 				{#each stationPoints.filter((s) => s.label) as st (st.i)}
-					<text class="station-label" x={st.xy[0] + 6} y={st.xy[1] - 6}>{st.p.name}</text>
+					<text class="station-label" x={st.xy[0] + stationSize / 2 + 3} y={st.xy[1]}>{st.p.name}</text>
 				{/each}
 			</g>
 		</g>
 	</svg>
 
 	{#if hover}
-		<div class="tooltip" style:left="{hover.x + 14}px" style:top="{hover.y + 14}px">
+		<div
+			class="tooltip"
+			style:left="{Math.max(4, Math.min(hover.x + 14, width - 284))}px"
+			style:top="{hover.y + 14 > height - 160 ? Math.max(4, hover.y - 150) : hover.y + 14}px"
+		>
 			{#if hover.kind === 'rail'}
 				<strong>{hover.line} line</strong>
 				<span class="muted">{hover.lineKind === 'metro' ? 'Metro Trains' : 'V/Line regional'}</span>
@@ -449,7 +515,7 @@
 					{/if}
 				</span>
 			{/if}
-			{#if hover.kind === 'suburb' && colorMode === 'suburb'}
+			{#if hover.kind === 'suburb' && view === 'suburbs'}
 				{#if hoverPiece}
 					<span class="muted small">Election-day 2CP · {hoverPiece.booths.length} booth{hoverPiece.booths.length > 1 ? 's' : ''}</span>
 					{#each tcpShares(hoverPiece.tcp) as sh (sh.id)}
@@ -562,21 +628,31 @@
 	.rail-line:hover {
 		stroke-width: 3.5px;
 	}
-	.station {
-		fill: var(--surface);
-		stroke: var(--rail);
-		stroke-width: 1.5px;
+	.stations use {
+		cursor: default;
+		filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.35));
 	}
-	.station:hover {
-		fill: var(--rail);
+	.stations use:hover {
+		transform-box: fill-box;
+		transform-origin: center;
+		transform: scale(1.25);
 	}
 	.booths rect {
-		/* dark outline so the marker reads against a fill of the same party colour */
+		/* dark outline so the marker reads against any fill */
 		stroke: var(--ink);
 		stroke-width: 1px;
+		cursor: pointer;
 	}
 	.booths rect:hover {
-		stroke: var(--ink);
+		stroke-width: 2px;
+	}
+	.booths rect.dim {
+		opacity: 0.35;
+	}
+	.booths rect.selected {
+		stroke: #ffd54a;
+		stroke-width: 3px;
+		paint-order: stroke;
 	}
 	.labels text {
 		text-anchor: middle;
@@ -599,8 +675,8 @@
 		fill: var(--ink-2);
 	}
 	.station-label {
-		font-size: 10px;
-		font-style: italic;
+		font-size: 10.5px;
+		font-weight: 600;
 		text-anchor: start !important;
 	}
 	.tooltip {

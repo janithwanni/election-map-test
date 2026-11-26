@@ -51,6 +51,12 @@ export function pieceFill(piece: PieceResult | undefined, result: DistrictResult
 	return interpolateRgb(NEUTRAL, partyColor(cand.partyCode))(t);
 }
 
+/** Party colour shaded by a 2CP share (50% → pale, 75%+ → full), as used for booths */
+export function shareFill(code: PartyCode, pct: number): string {
+	const t = 0.25 + 0.75 * Math.min(1, Math.max(0, (pct - 50) / 25));
+	return interpolateRgb(NEUTRAL, partyColor(code))(t);
+}
+
 /** Fill for suburb pieces without a booth */
 export const NO_DATA = 'var(--no-data)';
 

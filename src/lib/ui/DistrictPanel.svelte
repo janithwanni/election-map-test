@@ -1,19 +1,34 @@
 <script lang="ts">
 	import type { DistrictResult, ElectionData, IndexEntry } from '#lib/data/types.ts';
+	import type { ResultsView } from '#lib/map/ElectionMap.svelte';
 	import { fmt, partyColor } from '#lib/data/parties.ts';
 	import { boothPairDiffers, districtBoothTotal, pieceKey, tcpShares } from '#lib/data/booths.ts';
 	import PreferenceFlow from './PreferenceFlow.svelte';
 	import SuburbResults from './SuburbResults.svelte';
+	import BoothResults from './BoothResults.svelte';
 
 	type Props = {
 		district: IndexEntry;
 		data: ElectionData;
 		result: DistrictResult | undefined;
+		view: ResultsView;
 		highlightSuburb: string | null;
+		selectedBooth: number | null;
 		onselectsuburb: (id: string | null) => void;
+		onselectbooth: (index: number | null) => void;
 		onclose: () => void;
 	};
-	let { district, data, result, highlightSuburb, onselectsuburb, onclose }: Props = $props();
+	let {
+		district,
+		data,
+		result,
+		view,
+		highlightSuburb,
+		selectedBooth,
+		onselectsuburb,
+		onselectbooth,
+		onclose
+	}: Props = $props();
 
 	const MINOR = 0.02; // suburbs with <2% of their area here are boundary slivers, listed separately
 
@@ -29,13 +44,13 @@
 	);
 	const firstTotal = $derived(firstPrefs.reduce((a, b) => a + b.votes, 0));
 
-	// Bring the suburb card (top of the panel) into view whenever a suburb is picked
+	// Bring the suburb/booth card (top of the panel) into view whenever one is picked
 	let panelEl = $state<HTMLElement>();
 	$effect(() => {
-		if (highlightSuburb && panelEl) panelEl.scrollTo({ top: 0, behavior: 'smooth' });
+		if ((highlightSuburb || selectedBooth != null) && panelEl) panelEl.scrollTo({ top: 0, behavior: 'smooth' });
 	});
 
-	// Election-day booth results for each suburb piece in this district
+	// ---- Suburbs view: election-day booth totals for each suburb piece in this district --
 	const suburbRows = $derived(
 		main
 			.map((s) => ({ s, piece: data.pieceResults.get(pieceKey(district.slug, s.id)) }))
@@ -44,39 +59,69 @@
 	);
 	const boothVotes = $derived(districtBoothTotal(data.booths, district.slug));
 	const mappedVotes = $derived(suburbRows.reduce((a, r) => a + r.piece!.formal, 0));
-	const pairDiffers = $derived(
-		!!result && suburbRows.length > 0 && boothPairDiffers(result, suburbRows[0].piece!.tcp)
+
+	// ---- Booths view: every booth that reported for this district ----------------------
+	const boothRows = $derived(
+		data.booths
+			.map((b, i) => ({ b, i, r: b.results.find((x) => x.slug === district.slug) }))
+			.filter((x) => x.r)
+			.map((x) => ({ ...x, shares: tcpShares(x.r!.tcp) }))
 	);
-	// Order: suburbs where the district's 2CP leader is strongest first
+	const pairDiffers = $derived(!!result && boothRows.length > 0 && boothPairDiffers(result, boothRows[0].r!.tcp));
+
 	let sortBy = $state<'name' | 'lead'>('lead');
-	const sortedRows = $derived.by(() => {
-		const leader = result?.tcp[0].id;
-		const share = (r: (typeof suburbRows)[number]) => r.shares.find((x) => x.id === leader)?.pct ?? 0;
-		return [...suburbRows].sort((a, b) =>
-			sortBy === 'name' ? a.s.name.localeCompare(b.s.name) : share(b) - share(a)
+	const leaderShare = (shares: { id: string; pct: number }[]) =>
+		shares.find((x) => x.id === result?.tcp[0].id)?.pct ?? 0;
+	const sortedSuburbs = $derived(
+		[...suburbRows].sort((a, b) =>
+			sortBy === 'name' ? a.s.name.localeCompare(b.s.name) : leaderShare(b.shares) - leaderShare(a.shares)
+		)
+	);
+	const sortedBooths = $derived(
+		[...boothRows].sort((a, b) =>
+			sortBy === 'name' ? a.b.name.localeCompare(b.b.name) : leaderShare(b.shares) - leaderShare(a.shares)
+		)
+	);
+	// Order the bar segments as in the district's final 2CP (winner on the left)
+	const ordered = (shares: { id: string; pct: number }[]) =>
+		[...shares].sort(
+			(x, y) => (result?.tcp.findIndex((t) => t.id === x.id) ?? 0) - (result?.tcp.findIndex((t) => t.id === y.id) ?? 0)
 		);
-	});
 </script>
 
-<aside class="panel" bind:this={panelEl}>
-	<header>
-		<div>
-			<h2>{district.name}</h2>
-			<p class="muted">{district.region} Region</p>
-		</div>
-		<button class="close" onclick={onclose} aria-label="Close district panel">×</button>
-	</header>
+{#snippet tcpBar(shares: { id: string; pct: number }[], label: string)}
+	<span class="bar" role="img" aria-label="{label}: {shares.map((x) => `${byId.get(x.id)?.partyCode} ${x.pct.toFixed(1)}%`).join(', ')}">
+		{#each ordered(shares) as sh (sh.id)}
+			<span style:width="{sh.pct}%" style:background={partyColor(byId.get(sh.id)?.partyCode ?? 'OTH')}></span>
+		{/each}
+		<i class="majority"></i>
+	</span>
+	<span class="num">{byId.get(shares[0].id)?.partyCode} {shares[0].pct.toFixed(0)}%</span>
+{/snippet}
 
-	{#if highlightSuburb}
-		<SuburbResults {data} suburbId={highlightSuburb} onclear={() => onselectsuburb(null)} />
+{#snippet sortToggle()}
+	<button class="link" onclick={() => (sortBy = sortBy === 'lead' ? 'name' : 'lead')}>
+		Sort by {sortBy === 'lead' ? 'name' : 'result'}
+	</button>
+{/snippet}
+
+{#snippet coverageNote()}
+	{#if result}
+		<p class="muted small">
+			Election-day votes only: {fmt.format(boothVotes)} of {fmt.format(result.formal)} formal votes
+			({Math.round((boothVotes / result.formal) * 100)}%). Early, postal and absent votes are reported only for the whole district.
+			{#if pairDiffers}VEC's booth count used a different candidate pair from the final distribution here.{/if}
+		</p>
 	{/if}
+{/snippet}
 
+{#snippet districtResults()}
 	{#if result}
 		{@const [a, b] = result.tcp}
 		{@const ca = byId.get(a.id)!}
 		{@const cb = byId.get(b.id)!}
 		<section>
-			<h3>Two-candidate preferred</h3>
+			<h3>{view === 'districts' ? 'Two-candidate preferred' : 'District result · two-candidate preferred'}</h3>
 			<div class="tcp-names">
 				<span><b>{ca.name}</b> <span class="muted">{ca.partyCode}</span></span>
 				<span class="right"><b>{cb.name}</b> <span class="muted">{cb.partyCode}</span></span>
@@ -114,41 +159,75 @@
 		<section>
 			<PreferenceFlow {result} />
 		</section>
+	{/if}
+{/snippet}
 
-		<section>
-			<div class="row-head">
-				<h3>Results by suburb <span class="muted">(election-day booths)</span></h3>
-				<button class="link" onclick={() => (sortBy = sortBy === 'lead' ? 'name' : 'lead')}>
-					Sort by {sortBy === 'lead' ? 'name' : 'result'}
-				</button>
-			</div>
-			{#if suburbRows.length}
-				<ul class="by-suburb">
-					{#each sortedRows as { s, piece, shares } (s.id)}
+<aside class="panel" bind:this={panelEl}>
+	<header>
+		<div>
+			<h2>{district.name}</h2>
+			<p class="muted">{district.region} Region</p>
+		</div>
+		<button class="close" onclick={onclose} aria-label="Close district panel">×</button>
+	</header>
+
+	{#if view === 'districts'}
+		<!-- District view: the full district result, as before -->
+		{@render districtResults()}
+	{:else if view === 'suburbs'}
+		{#if highlightSuburb}
+			<SuburbResults {data} suburbId={highlightSuburb} onclear={() => onselectsuburb(null)} />
+		{/if}
+		{#if result}
+			<section>
+				<div class="row-head">
+					<h3>Results by suburb</h3>
+					{@render sortToggle()}
+				</div>
+				{#if suburbRows.length}
+					<ul class="rows">
+						{#each sortedSuburbs as { s, piece, shares } (s.id)}
+							<li>
+								<button class="sname" class:active={s.id === highlightSuburb} onclick={() => onselectsuburb(s.id)}>{s.name}</button>
+								{@render tcpBar(shares, s.name)}
+								<span class="num muted" title="{piece!.booths.length} booth(s)">{fmt.format(piece!.formal)}</span>
+							</li>
+						{/each}
+					</ul>
+					<p class="muted small">
+						2CP at booths inside each suburb (left = {byId.get(result.tcp[0].id)?.partyCode}). Suburbs listed cover
+						{fmt.format(mappedVotes)} of the district's {fmt.format(boothVotes)} election-day votes.
+					</p>
+					{@render coverageNote()}
+				{:else}
+					<p class="muted small">No booth results could be placed in this district.</p>
+				{/if}
+			</section>
+		{/if}
+		{@render districtResults()}
+	{:else}
+		{#if selectedBooth != null}
+			<BoothResults {data} boothIndex={selectedBooth} onclear={() => onselectbooth(null)} />
+		{/if}
+		{#if result}
+			<section>
+				<div class="row-head">
+					<h3>Booths <span class="muted">({boothRows.length})</span></h3>
+					{@render sortToggle()}
+				</div>
+				<ul class="rows">
+					{#each sortedBooths as { b, i, r, shares } (i)}
 						<li>
-							<button class="sname" class:active={s.id === highlightSuburb} onclick={() => onselectsuburb(s.id)}>{s.name}</button>
-							<span class="bar" role="img" aria-label="{s.name}: {shares.map((x) => `${byId.get(x.id)?.partyCode} ${x.pct.toFixed(1)}%`).join(', ')}">
-								{#each [...shares].sort((x, y) => result.tcp.findIndex((t) => t.id === x.id) - result.tcp.findIndex((t) => t.id === y.id)) as sh (sh.id)}
-									<span style:width="{sh.pct}%" style:background={partyColor(byId.get(sh.id)?.partyCode ?? 'OTH')}></span>
-								{/each}
-								<i class="majority"></i>
-							</span>
-							<span class="num">{byId.get(shares[0].id)?.partyCode} {shares[0].pct.toFixed(0)}%</span>
-							<span class="num muted" title="{piece!.booths.length} booth(s)">{fmt.format(piece!.formal)}</span>
+							<button class="sname" class:active={i === selectedBooth} title={b.venue} onclick={() => onselectbooth(i)}>{b.name}</button>
+							{@render tcpBar(shares, b.name)}
+							<span class="num muted">{fmt.format(Object.values(r!.tcp).reduce((x, y) => x + y, 0))}</span>
 						</li>
 					{/each}
 				</ul>
-				<p class="muted small">
-					Bars show the 2CP at booths inside each suburb (left = {byId.get(result.tcp[0].id)?.partyCode}).
-					Suburbs listed: {fmt.format(mappedVotes)} of {fmt.format(boothVotes)} election-day votes
-					({Math.round((boothVotes / result.formal) * 100)}% of all formal votes; the rest were early, postal or
-					absent).{#if pairDiffers}
-						VEC's booth count used a different candidate pair from the final distribution here.{/if}
-				</p>
-			{:else}
-				<p class="muted small">No booth results could be placed in this district.</p>
-			{/if}
-		</section>
+				{@render coverageNote()}
+			</section>
+		{/if}
+		{@render districtResults()}
 	{/if}
 
 	<section>
@@ -314,14 +393,14 @@
 		font-size: 12px;
 		padding: 0;
 	}
-	.by-suburb {
+	.rows {
 		list-style: none;
 		margin: 0;
 		padding: 0;
 		display: grid;
 		gap: 3px;
 	}
-	.by-suburb li {
+	.rows li {
 		display: grid;
 		grid-template-columns: 110px 1fr 58px 48px;
 		gap: 8px;

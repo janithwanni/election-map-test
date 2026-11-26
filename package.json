@@ -19,7 +19,9 @@
 		"data:results": "node scripts/build-results.mjs",
 		"data": "npm run data:geo && npm run data:results && npm run data:booths && npm run data:rail",
 		"data:rail": "node --max-old-space-size=4096 scripts/build-rail.mjs",
-		"data:booths": "node scripts/build-booths.mjs"
+		"data:booths": "node scripts/build-booths.mjs",
+		"deploy": "npm run build && wrangler deploy",
+		"cf:preview": "npm run build && wrangler dev"
 	},
 	"devDependencies": {
 		"@sveltejs/adapter-static": "^4.0.1",
@@ -40,6 +42,7 @@
 		"svelte-check": "^4.7.8",
 		"typescript": "^6.0.3",
 		"vite": "^8.3.8",
+		"wrangler": "^4.168.0",
 		"xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
 	},
 	"dependencies": {

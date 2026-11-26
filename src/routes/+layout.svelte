@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import ElectionMap, { type ColorMode } from '#lib/map/ElectionMap.svelte';
+	import ElectionMap, { type ResultsView } from '#lib/map/ElectionMap.svelte';
 	import DistrictPanel from '#lib/ui/DistrictPanel.svelte';
 	import Search from '#lib/ui/Search.svelte';
 	import Legend from '#lib/ui/Legend.svelte';
@@ -12,16 +12,52 @@
 	let { data, children }: LayoutProps = $props();
 	const election = $derived(data.election);
 
-	// The selected district lives in the URL (/district/<slug>) so views can be linked/bookmarked
+	const VIEWS: { id: ResultsView; label: string; hint: string }[] = [
+		{ id: 'districts', label: 'Districts', hint: 'Final result in each electoral district' },
+		{ id: 'suburbs', label: 'Suburbs', hint: 'Election-day booth votes added up by suburb' },
+		{ id: 'booths', label: 'Booths', hint: 'Each election-day voting centre' }
+	];
+
+	// Selected district and view both live in the URL (/district/<slug>?view=booths) so any view
+	// can be linked or bookmarked
 	const selectedSlug = $derived(page.params.slug ?? null);
 	const selected = $derived(selectedSlug ? election.indexBySlug.get(selectedSlug) : undefined);
+	const view = $derived.by<ResultsView>(() => {
+		const v = page.url.searchParams.get('view');
+		return v === 'suburbs' || v === 'booths' ? v : 'districts';
+	});
 
 	let highlightSuburb = $state<string | null>(null);
+	let selectedBooth = $state<number | null>(null);
 	let showAllSuburbs = $state(false);
-	let colorMode = $state<ColorMode>('district');
 	let showRail = $state(true);
-	let showBooths = $state(false);
 	let map: ElectionMap | undefined = $state();
+
+	// Mobile UI state
+	let optionsOpen = $state(false);
+	let sheetExpanded = $state(false);
+	// The collapsed bottom sheet is 45dvh tall (see .panel-area); the map centres the selected
+	// district in the space above it
+	const SHEET_FRACTION = 0.45;
+	let innerHeight = $state(0);
+	let isMobile = $state(false);
+	$effect(() => {
+		const mq = window.matchMedia('(max-width: 760px)');
+		isMobile = mq.matches;
+		const on = (e: MediaQueryListEvent) => (isMobile = e.matches);
+		mq.addEventListener('change', on);
+		return () => mq.removeEventListener('change', on);
+	});
+
+	function href(slug: string | null, v: ResultsView = view) {
+		const path = slug ? resolve('/district/[slug]', { slug }) : resolve('/');
+		return v === 'districts' ? path : `${path}?view=${v}`;
+	}
+
+	function setView(v: ResultsView) {
+		if (v === view) return;
+		goto(href(selectedSlug, v), { reset: false, replace: true });
+	}
 
 	function selectDistrict(slug: string | null) {
 		if (slug === selectedSlug) return;
@@ -29,13 +65,25 @@
 		if (slug && highlightSuburb && !election.indexBySlug.get(slug)?.suburbs.some((s) => s.id === highlightSuburb)) {
 			highlightSuburb = null;
 		}
-		if (!slug) highlightSuburb = null;
-		goto(slug ? resolve('/district/[slug]', { slug }) : resolve('/'), { reset: false });
+		if (selectedBooth != null && !election.booths[selectedBooth].results.some((r) => r.slug === slug)) {
+			selectedBooth = null;
+		}
+		if (!slug) {
+			highlightSuburb = null;
+			selectedBooth = null;
+			sheetExpanded = false;
+		}
+		goto(href(slug), { reset: false });
 	}
 
 	function selectSuburb(suburbId: string, districtSlug: string) {
 		highlightSuburb = suburbId;
-		if (districtSlug !== selectedSlug) goto(resolve('/district/[slug]', { slug: districtSlug }), { reset: false });
+		if (districtSlug !== selectedSlug) goto(href(districtSlug), { reset: false });
+	}
+
+	function selectBooth(index: number | null, districtSlug?: string) {
+		selectedBooth = index;
+		if (index != null && districtSlug && districtSlug !== selectedSlug) goto(href(districtSlug), { reset: false });
 	}
 
 	function onkeydown(e: KeyboardEvent) {
@@ -45,27 +93,65 @@
 
 <svelte:head>
 	<link rel="icon" href={favicon} />
+	<meta name="theme-color" content="#1d2733" />
+	<meta
+		name="description"
+		content="Interactive map of the 2022 Victorian state election: districts, suburbs, booths, preference flows and train lines."
+	/>
 </svelte:head>
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} bind:innerHeight />
 
 <div class="app" class:with-panel={!!selected}>
 	<header class="toolbar">
-		<h1>Victorian State Election 2022 <span>Districts &amp; suburbs</span></h1>
-		<Search index={election.index} onselectdistrict={selectDistrict} onselectsuburb={selectSuburb} />
-		<div class="controls">
-			<button onclick={() => map?.zoomToMelbourne()}>Metro Melbourne</button>
-			<button onclick={() => (selected ? selectDistrict(null) : map?.resetZoom())}>Whole state</button>
-			<label class="select">
-				Colour by
-				<select bind:value={colorMode}>
-					<option value="district">District result</option>
-					<option value="suburb">Suburb (election-day booths)</option>
-					<option value="none">Nothing</option>
-				</select>
+		<div class="title-row">
+			<h1>Victorian Election 2022 <span>Results map</span></h1>
+			<button
+				class="options-toggle"
+				aria-expanded={optionsOpen}
+				aria-controls="map-options"
+				onclick={() => (optionsOpen = !optionsOpen)}
+			>
+				{optionsOpen ? 'Done' : 'Options'}
+			</button>
+		</div>
+
+		<div class="view-switch" role="radiogroup" aria-label="Show results by">
+			<span class="view-label">Results by</span>
+			{#each VIEWS as v (v.id)}
+				<button
+					role="radio"
+					aria-checked={view === v.id}
+					class:active={view === v.id}
+					title={v.hint}
+					onclick={() => setView(v.id)}
+				>
+					{v.label}
+				</button>
+			{/each}
+		</div>
+
+		<div class="search-wrap">
+			<Search index={election.index} onselectdistrict={selectDistrict} onselectsuburb={selectSuburb} />
+		</div>
+
+		<div class="controls" id="map-options" class:open={optionsOpen}>
+			<button
+				onclick={() => {
+					map?.zoomToMelbourne();
+					optionsOpen = false;
+				}}>Metro Melbourne</button
+			>
+			<button
+				onclick={() => {
+					if (selected) selectDistrict(null);
+					else map?.resetZoom();
+					optionsOpen = false;
+				}}>Whole state</button
+			>
+			<label><input type="checkbox" bind:checked={showRail} /> Train lines &amp; stations</label>
+			<label title={view === 'suburbs' ? 'Always on in the suburbs view' : ''}>
+				<input type="checkbox" bind:checked={showAllSuburbs} disabled={view === 'suburbs'} /> All suburb boundaries
 			</label>
-			<label><input type="checkbox" bind:checked={showRail} /> Train lines</label>
-			<label><input type="checkbox" bind:checked={showBooths} /> Booths</label>
-			<label><input type="checkbox" bind:checked={showAllSuburbs} disabled={colorMode === 'suburb'} /> All suburbs</label>
 		</div>
 	</header>
 
@@ -76,31 +162,48 @@
 			{selectedSlug}
 			{highlightSuburb}
 			{showAllSuburbs}
-			{colorMode}
+			{view}
 			{showRail}
-			{showBooths}
+			{selectedBooth}
+			bottomInset={selected && isMobile ? Math.round(innerHeight * SHEET_FRACTION) : 0}
 			onselectdistrict={selectDistrict}
 			onselectsuburb={selectSuburb}
+			onselectbooth={selectBooth}
 		/>
-		{#if colorMode !== 'none'}
-			<div class="legend-pos"><Legend results={election.results} mode={colorMode} {showRail} {showBooths} /></div>
-		{/if}
+		<div class="legend-pos" class:raised={!!selected}>
+			<Legend results={election.results} {view} {showRail} collapsible={isMobile} />
+		</div>
 		{#if !selected}
-			<p class="hint">Click a district to see its suburbs and preference flows · scroll to zoom · drag to pan</p>
+			<p class="hint">
+				{view === 'booths' ? 'Click a booth or district' : 'Click a district'} for details · scroll or pinch to zoom · drag
+				to pan
+			</p>
 		{/if}
 		<footer class="attribution">
-			Boundaries: Vicmap Admin (DEECA) · Rail: Dept of Transport (current network) · Results: Victorian Electoral Commission · CC BY 4.0
+			Boundaries: Vicmap Admin · Rail: Dept of Transport (current network) · Results: VEC · CC BY 4.0
 		</footer>
 	</main>
 
 	{#if selected}
-		<div class="panel-area">
+		<!-- Side panel on desktop; bottom sheet on mobile -->
+		<div class="panel-area" class:expanded={sheetExpanded}>
+			<button
+				class="sheet-handle"
+				aria-label={sheetExpanded ? 'Collapse details' : 'Expand details'}
+				aria-expanded={sheetExpanded}
+				onclick={() => (sheetExpanded = !sheetExpanded)}
+			>
+				<span></span>
+			</button>
 			<DistrictPanel
 				district={selected}
 				data={election}
 				result={election.results[selected.slug]}
+				{view}
 				{highlightSuburb}
+				{selectedBooth}
 				onselectsuburb={(id) => (highlightSuburb = id)}
+				onselectbooth={(i) => selectBooth(i)}
 				onclose={() => selectDistrict(null)}
 			/>
 		</div>
@@ -124,6 +227,8 @@
 		--suburb-stroke: #8b98a5;
 		--rail: #22252a;
 		--no-data: #e4e6e9;
+		--station-metro: #1d2733;
+		--station-vline: #7b2c83;
 		color-scheme: light;
 	}
 	@media (prefers-color-scheme: dark) {
@@ -141,6 +246,8 @@
 			--suburb-stroke: #6f7c89;
 			--rail: #f1f3f5;
 			--no-data: #333b45;
+			--station-metro: #0b0f14;
+			--station-vline: #9b46a4;
 			color-scheme: dark;
 		}
 	}
@@ -155,44 +262,90 @@
 			sans-serif;
 		background: var(--surface);
 		color: var(--ink);
+		-webkit-text-size-adjust: 100%;
 	}
 	.app {
 		display: grid;
 		grid-template-rows: auto 1fr;
 		grid-template-columns: 1fr;
 		height: 100vh;
+		height: 100dvh; /* excludes mobile browser chrome */
 	}
 	.app.with-panel {
 		grid-template-columns: 1fr 400px;
 	}
+
+	/* ---- Toolbar ---- */
 	.toolbar {
 		grid-column: 1 / -1;
 		display: flex;
 		align-items: center;
-		gap: 16px;
+		gap: 10px 16px;
 		flex-wrap: wrap;
-		padding: 10px 16px;
+		padding: 8px 16px;
+		padding-top: max(8px, env(safe-area-inset-top));
 		border-bottom: 1px solid var(--border);
 		background: var(--surface);
 		z-index: 10;
 	}
+	.title-row {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+	}
 	h1 {
 		font-size: 16px;
 		margin: 0;
-		margin-right: auto;
+		white-space: nowrap;
 	}
 	h1 span {
 		font-weight: 400;
 		color: var(--ink-2);
 		margin-left: 6px;
 	}
+	.options-toggle {
+		display: none;
+	}
+	.view-switch {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		padding: 3px;
+		background: var(--track);
+		border-radius: 8px;
+	}
+	.view-label {
+		font-size: 12px;
+		color: var(--ink-2);
+		padding: 0 6px 0 4px;
+	}
+	.view-switch button {
+		border: none;
+		background: none;
+		color: var(--ink);
+		padding: 6px 12px;
+		border-radius: 6px;
+		font-size: 13px;
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.view-switch button.active {
+		background: var(--surface);
+		box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+		font-weight: 600;
+	}
+	.search-wrap {
+		margin-left: auto;
+	}
 	.controls {
 		display: flex;
 		align-items: center;
 		gap: 10px;
 		font-size: 13px;
+		flex-wrap: wrap;
 	}
-	.controls button {
+	.controls button,
+	.options-toggle {
 		padding: 6px 10px;
 		border: 1px solid var(--border);
 		background: var(--surface);
@@ -204,21 +357,14 @@
 	.controls button:hover {
 		border-color: var(--ink-2);
 	}
-	.controls select {
-		margin-left: 4px;
-		padding: 5px 6px;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--surface);
-		color: var(--ink);
-		font-size: 13px;
-	}
 	.controls label {
 		display: flex;
 		align-items: center;
 		gap: 4px;
 		cursor: pointer;
 	}
+
+	/* ---- Map area ---- */
 	.map-area {
 		position: relative;
 		min-height: 0;
@@ -226,11 +372,16 @@
 	}
 	.panel-area {
 		min-height: 0;
+		position: relative;
+	}
+	.sheet-handle {
+		display: none;
 	}
 	.legend-pos {
 		position: absolute;
 		left: 12px;
 		bottom: 30px;
+		z-index: 2;
 	}
 	.hint {
 		position: absolute;
@@ -257,10 +408,138 @@
 		padding: 2px 6px;
 		border-radius: 4px;
 	}
-	@media (max-width: 860px) {
+
+	/* ---- Tablet: narrower panel ---- */
+	@media (max-width: 1100px) {
+		.app.with-panel {
+			grid-template-columns: 1fr 340px;
+		}
+		.view-label {
+			display: none;
+		}
+	}
+
+	/* ---- Mobile: stacked toolbar, full-bleed map, details in a bottom sheet ---- */
+	@media (max-width: 760px) {
+		.app,
 		.app.with-panel {
 			grid-template-columns: 1fr;
-			grid-template-rows: auto 55vh 1fr;
+			grid-template-rows: auto 1fr;
+		}
+		.toolbar {
+			padding: 8px 10px;
+			padding-top: max(8px, env(safe-area-inset-top));
+			gap: 8px;
+		}
+		.title-row {
+			width: 100%;
+			justify-content: space-between;
+		}
+		h1 {
+			font-size: 15px;
+		}
+		h1 span {
+			display: none;
+		}
+		.options-toggle {
+			display: block;
+			min-height: 36px;
+		}
+		.view-switch {
+			width: 100%;
+			box-sizing: border-box;
+		}
+		.view-switch button {
+			flex: 1;
+			min-height: 38px;
+			font-size: 14px;
+		}
+		.search-wrap {
+			width: 100%;
+			margin-left: 0;
+		}
+		.search-wrap :global(.search) {
+			width: 100%;
+		}
+		.search-wrap :global(input) {
+			font-size: 16px; /* stops iOS zooming into the field */
+			min-height: 40px;
+		}
+		.controls {
+			display: none;
+			width: 100%;
+			gap: 8px;
+		}
+		.controls.open {
+			display: flex;
+		}
+		.controls button {
+			min-height: 40px;
+			flex: 1;
+		}
+		.controls label {
+			width: 100%;
+			min-height: 36px;
+			font-size: 14px;
+		}
+		.controls input[type='checkbox'] {
+			width: 18px;
+			height: 18px;
+		}
+		.hint,
+		.attribution {
+			display: none;
+		}
+		.legend-pos {
+			left: 8px;
+			bottom: calc(10px + env(safe-area-inset-bottom));
+		}
+		/* The bottom sheet covers the legend's spot */
+		.legend-pos.raised {
+			display: none;
+		}
+
+		.panel-area {
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			height: 45dvh;
+			z-index: 20;
+			background: var(--surface);
+			border-radius: 14px 14px 0 0;
+			box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.18);
+			transition: height 0.25s ease;
+			display: flex;
+			flex-direction: column;
+			padding-bottom: env(safe-area-inset-bottom);
+			box-sizing: border-box;
+		}
+		.panel-area.expanded {
+			height: 88dvh;
+		}
+		.panel-area :global(.panel) {
+			flex: 1;
+			min-height: 0;
+			border-left: none;
+			padding-top: 4px;
+		}
+		.sheet-handle {
+			display: flex;
+			justify-content: center;
+			align-items: center;
+			width: 100%;
+			height: 24px;
+			flex: none;
+			border: none;
+			background: none;
+			cursor: pointer;
+		}
+		.sheet-handle span {
+			width: 40px;
+			height: 5px;
+			border-radius: 3px;
+			background: var(--border);
 		}
 	}
 </style>

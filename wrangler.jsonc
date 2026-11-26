@@ -1,0 +1,12 @@
+// Cloudflare Workers (static assets) config. The site is a fully static SvelteKit build in ./build.
+// Deploy: `npm run deploy` (runs the build, then `wrangler deploy`). Preview locally: `npm run cf:preview`.
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "vic-election-map",
+	"compatibility_date": "2026-11-01",
+	"assets": {
+		"directory": "./build",
+		// /district/<slug> etc. are client-side routes: serve index.html for unknown paths
+		"not_found_handling": "single-page-application"
+	}
+}
