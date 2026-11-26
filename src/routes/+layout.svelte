@@ -86,6 +86,16 @@
 		if (index != null && districtSlug && districtSlug !== selectedSlug) goto(href(districtSlug), { reset: false });
 	}
 
+	/** The only action that zooms the map back out: deselect everything and show the whole state */
+	function resetView() {
+		highlightSuburb = null;
+		selectedBooth = null;
+		sheetExpanded = false;
+		optionsOpen = false;
+		if (selectedSlug) goto(href(null), { reset: false });
+		map?.resetZoom();
+	}
+
 	function onkeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape' && !(e.target instanceof HTMLInputElement)) selectDistrict(null);
 	}
@@ -141,13 +151,7 @@
 					optionsOpen = false;
 				}}>Metro Melbourne</button
 			>
-			<button
-				onclick={() => {
-					if (selected) selectDistrict(null);
-					else map?.resetZoom();
-					optionsOpen = false;
-				}}>Whole state</button
-			>
+			<button onclick={resetView}>Whole state</button>
 			<label><input type="checkbox" bind:checked={showRail} /> Train lines &amp; stations</label>
 			<label title={view === 'suburbs' ? 'Always on in the suburbs view' : ''}>
 				<input type="checkbox" bind:checked={showAllSuburbs} disabled={view === 'suburbs'} /> All suburb boundaries
@@ -169,6 +173,7 @@
 			onselectdistrict={selectDistrict}
 			onselectsuburb={selectSuburb}
 			onselectbooth={selectBooth}
+			onreset={resetView}
 		/>
 		<div class="legend-pos" class:raised={!!selected}>
 			<Legend results={election.results} {view} {showRail} collapsible={isMobile} />

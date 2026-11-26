@@ -4,8 +4,9 @@
 </script>
 
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { geoMercator, geoPath } from 'd3-geo';
+	import { onMount, untrack } from 'svelte';
+	import { geoContains, geoMercator, geoPath, type GeoStream } from 'd3-geo';
+	import { thinStream } from './thin.ts';
 	import { zoom as d3zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
 	import { select } from 'd3-selection';
 	import 'd3-transition';
@@ -27,6 +28,8 @@
 		onselectdistrict: (slug: string | null) => void;
 		onselectsuburb: (suburbId: string, districtSlug: string) => void;
 		onselectbooth: (index: number, districtSlug: string) => void;
+		/** Reset view: deselect everything and zoom back out to the whole state */
+		onreset: () => void;
 	};
 	let {
 		data,
@@ -39,7 +42,8 @@
 		bottomInset = 0,
 		onselectdistrict,
 		onselectsuburb,
-		onselectbooth
+		onselectbooth,
+		onreset
 	}: Props = $props();
 
 	const MAX_ZOOM = 400;
@@ -52,8 +56,21 @@
 	let svgEl: SVGSVGElement;
 	let width = $state(0);
 	let height = $state(0);
-	let transform = $state<ZoomTransform>(zoomIdentity);
-	let zoomBehavior: ZoomBehavior<SVGSVGElement, unknown> | undefined;
+	let zoomBehavior: ZoomBehavior<HTMLDivElement, unknown> | undefined;
+
+	// ---- Two transforms (the key to smooth zooming) --------------------------------
+	// `transform` is the live zoom, updated on every frame of a gesture or animation.
+	// `drawT` is the zoom the SVG paths were last projected at. During a gesture the path layer is
+	// just moved/scaled by the difference between the two (a cheap compositor transform); paths are
+	// re-projected only when the gesture ends or the difference gets large (detail would blur, or
+	// the clipped edges would come into view). Point layers (labels, stations, booths) are cheap and
+	// are positioned from the live transform every frame.
+	let transform = $state.raw<ZoomTransform>(zoomIdentity);
+	let drawT = $state.raw<ZoomTransform>(zoomIdentity);
+	const k = $derived(transform.k);
+
+	// Paths are projected this far beyond each edge so panning doesn't reveal blank space
+	const margin = $derived(Math.round(Math.max(width, height) * 0.6));
 
 	// ---- Projection ----------------------------------------------------------------
 	// `projection` fits the whole state (zoom k = 1). It's used for layout maths: bounds, centroids
@@ -69,21 +86,33 @@
 	);
 	const basePath = $derived(geoPath(projection));
 
-	// Paths are drawn with a projection that already includes the zoom (geometric zoom) and are
-	// clipped to the viewport. Scaling a <g> by 100×+ instead leaves state-wide paths at
-	// ±100,000 px, which overflows the browser rasteriser's fixed-point range and paints garbage.
+	// Paths are projected with the zoom applied (geometric zoom) and clipped near the viewport.
+	// Scaling a <g> by 100×+ instead leaves state-wide paths at ±100,000 px, which overflows the
+	// browser rasteriser's fixed-point range and paints garbage.
 	const zoomPath = $derived.by(() => {
 		const [tx, ty] = projection.translate();
-		const { k, x, y } = transform;
-		return geoPath(
-			geoMercator()
-				.scale(projection.scale() * k)
-				.translate([x + k * tx, y + k * ty])
-				.clipExtent([
-					[-20, -20],
-					[width + 20, height + 20]
-				])
-		);
+		const { k: dk, x, y } = drawT;
+		const proj = geoMercator()
+			.scale(projection.scale() * dk)
+			.translate([x + dk * tx, y + dk * ty])
+			.precision(0) // no adaptive resampling: the data is already dense
+			// Skip d3's default antimeridian pre-clipping: Victoria is nowhere near the date line, and
+			// its per-polygon point-in-sphere test was the single biggest cost of re-drawing suburbs
+			.preclip((stream) => stream)
+			.clipExtent([
+				[-margin, -margin],
+				[width + margin, height + margin]
+			]);
+		// Drop projected points closer than ~0.7px to the previous one: invisible detail that would
+		// otherwise make thousands of paths slower to build, parse and paint when zoomed out
+		const thinned = { stream: (out: GeoStream) => proj.stream(thinStream(out, 0.5)) };
+		return geoPath(thinned).digits(1);
+	});
+
+	// Live transform relative to the one the paths were drawn at
+	const layerTransform = $derived.by(() => {
+		const s = transform.k / drawT.k;
+		return `translate(${transform.x - s * drawT.x}px, ${transform.y - s * drawT.y}px) scale(${s})`;
 	});
 
 	const districts = $derived(
@@ -113,17 +142,30 @@
 	);
 
 	const selected = $derived(districts.find((d) => d.p.slug === selectedSlug) ?? null);
-	const k = $derived(transform.k);
 
-	// Is a base-space bounding box on screen at the current zoom?
-	function onScreen([[x0, y0], [x1, y1]]: [number, number][]) {
-		const [a, b] = [transform.apply([x0, y0]), transform.apply([x1, y1])];
-		return b[0] >= -20 && a[0] <= width + 20 && b[1] >= -20 && a[1] <= height + 20;
+	// Is a base-space bounding box within the drawn area (viewport + margin) at zoom `t`?
+	function inView([[x0, y0], [x1, y1]]: [number, number][], t: ZoomTransform, pad: number) {
+		const [a, b] = [t.apply([x0, y0]), t.apply([x1, y1])];
+		return b[0] >= -pad && a[0] <= width + pad && b[1] >= -pad && a[1] <= height + pad;
 	}
 
-	// ---- What to draw -------------------------------------------------------------
+	// ---- Fills: computed once per view/data, never per frame ------------------------
+	const districtFills = $derived(
+		new Map(
+			districts.map((d) => [d.p.slug, view === 'districts' ? marginFill(data.results[d.p.slug]) : 'var(--map-land)'])
+		)
+	);
+	const pieceFills = $derived.by(() => {
+		if (view !== 'suburbs') return null;
+		return pieces.map((s) => {
+			const slug = districtSlug(s.p.district_id);
+			return pieceFill(data.pieceResults.get(pieceKey(slug, s.p.suburb_id)), data.results[slug]);
+		});
+	});
+
+	// ---- Paths (re-projected only when drawT changes) --------------------------------
 	const districtShapes = $derived(
-		districts.map((d) => ({ ...d, d: onScreen(d.bounds) ? (zoomPath(d.f) ?? '') : '' }))
+		districts.map((d) => ({ ...d, d: inView(d.bounds, drawT, margin) ? (zoomPath(d.f) ?? '') : '' }))
 	);
 	const selectedShape = $derived(districtShapes.find((d) => d.p.slug === selectedSlug) ?? null);
 
@@ -137,43 +179,94 @@
 					(selected && s.p.district_id === selected.p.district_id) ||
 					(highlightSuburb && s.p.suburb_id === highlightSuburb)
 			)
-			.filter((s) => onScreen(s.bounds))
+			.filter((s) => inView(s.bounds, drawT, margin))
 			.map((s) => ({ ...s, d: zoomPath(s.f) ?? '' }))
 			.filter((s) => s.d)
 	);
 
-	function pieceFillFor(p: SuburbPieceProps) {
-		if (view !== 'suburbs') return 'transparent';
-		const slug = districtSlug(p.district_id);
-		return pieceFill(data.pieceResults.get(pieceKey(slug, p.suburb_id)), data.results[slug]);
+	// Suburbs view: ~5,600 filled pieces. Instead of one DOM element each, pieces are merged into one
+	// path per fill colour (fills are quantised, so ~40 paths) plus one path for all boundaries, and
+	// the piece under the pointer is found in JS (see pieceAt). Far cheaper to build, paint and hit-test.
+	const suburbChoropleth = $derived.by(() => {
+		if (view !== 'suburbs' || !pieceFills) return null;
+		const byFill = new Map<string, string[]>();
+		const outlines: string[] = [];
+		for (const s of visiblePieces) {
+			const fill = pieceFills[s.i];
+			let list = byFill.get(fill);
+			if (!list) byFill.set(fill, (list = []));
+			list.push(s.d);
+			outlines.push(s.d);
+		}
+		return { fills: [...byFill].map(([fill, ds]) => ({ fill, d: ds.join('') })), outline: outlines.join('') };
+	});
+	const highlightPieces = $derived(highlightSuburb ? visiblePieces.filter((s) => s.p.suburb_id === highlightSuburb) : []);
+
+	/** Suburb piece under a screen point (suburbs view hit-testing) */
+	function pieceAt(sx: number, sy: number) {
+		const [bx, by] = transform.invert([sx, sy]);
+		const lonlat = projection.invert?.([bx, by]);
+		if (!lonlat) return null;
+		for (const s of pieces) {
+			const [[x0, y0], [x1, y1]] = s.bounds;
+			if (bx < x0 || bx > x1 || by < y0 || by > y1) continue;
+			if (geoContains(s.f, lonlat)) return s;
+		}
+		return null;
+	}
+	let hoverFrame = 0;
+	function suburbHover(e: PointerEvent) {
+		if (view !== 'suburbs' || e.pointerType !== 'mouse') return;
+		const pos = pointer(e);
+		cancelAnimationFrame(hoverFrame);
+		// at most one hit-test per frame
+		hoverFrame = requestAnimationFrame(() => {
+			const s = pieceAt(pos.x, pos.y);
+			hover = s ? { kind: 'suburb', p: s.p, ...pos } : hover?.kind === 'suburb' ? null : hover;
+		});
+	}
+	function suburbClick(e: MouseEvent) {
+		if (view !== 'suburbs') return;
+		const pos = pointer(e);
+		const s = pieceAt(pos.x, pos.y);
+		if (!s) return;
+		e.stopPropagation();
+		onselectsuburb(s.p.suburb_id, districtSlug(s.p.district_id));
 	}
 
-	// ---- Rail ------------------------------------------------------------------------
 	const railShapes = $derived(
 		showRail && width
 			? data.railLines.features.map((f, i) => ({ i, p: f.properties, d: zoomPath(f) ?? '' })).filter((r) => r.d)
 			: []
 	);
-	// Station icons: V/Line always; metro once zoomed in past state scale (they're dense in Melbourne).
+
+	// ---- Point layers: base positions once per resize, screen positions per frame -----
+	const onScreenXY = (xy: [number, number], pad = 20) =>
+		xy[0] > -pad && xy[0] < width + pad && xy[1] > -pad && xy[1] < height + pad;
+
+	const stationBase = $derived(
+		width ? data.stations.features.map((f, i) => ({ i, p: f.properties, base: projection(f.geometry.coordinates as [number, number])! })) : []
+	);
+	// Station icons: V/Line from state scale (a little later on phones); metro once zoomed in.
 	// Icon size grows with zoom; names appear when there's room.
 	const stationSize = $derived(k >= 12 ? 18 : k >= 4 ? 15 : 12);
 	const stationPoints = $derived.by(() => {
-		if (!showRail || !width) return [];
-		return data.stations.features
-			// On narrow screens wait until zoomed in a little before showing any station
-			.filter((f) => (f.properties.kind !== 'metro' ? k >= (width < 600 ? 1.8 : 1) : k >= 2))
-			.map((f, i) => {
-				const xy = transform.apply(projection(f.geometry.coordinates as [number, number])!);
-				return { i, p: f.properties, xy, label: k >= (f.properties.kind === 'regional' ? 3 : width < 600 ? 22 : 10) };
-			})
-			.filter((s) => s.xy[0] > -20 && s.xy[0] < width + 20 && s.xy[1] > -20 && s.xy[1] < height + 20);
+		if (!showRail) return [];
+		const narrow = width < 600;
+		const out = [];
+		for (const s of stationBase) {
+			const metro = s.p.kind === 'metro';
+			if (metro ? k < 2 : k < (narrow ? 1.8 : 1)) continue;
+			const xy = transform.apply(s.base);
+			if (!onScreenXY(xy)) continue;
+			out.push({ ...s, xy, label: k >= (s.p.kind === 'regional' ? 3 : narrow ? 22 : 10) });
+		}
+		return out;
 	});
 
-	// ---- Booths (election-day voting centres): only in the booths view ------------------
-	const boothPoints = $derived.by(() => {
+	// Booth styling depends on the view and selected district only, so it's computed once per change
+	const boothBase = $derived.by(() => {
 		if (view !== 'booths' || !width) return [];
-		// Marker size ~ √votes so area tracks turnout; scaled up a little as you zoom in
-		const zoomBoost = Math.min(1.6, 0.8 + Math.log2(k) * 0.12);
 		return data.booths
 			.map((b, i) => {
 				// Colour by the selected district's count if the booth served it, else its first district
@@ -181,101 +274,159 @@
 				const shares = tcpShares(r.tcp);
 				const votes = shares.reduce((a, x) => a + x.votes, 0);
 				const cand = data.results[r.slug]?.candidates.find((c) => c.id === shares[0]?.id);
-				const xy = transform.apply(projection([b.lon, b.lat])!);
-				const size = Math.max(5, Math.min(16, Math.sqrt(votes) / 4)) * zoomBoost;
 				return {
 					i,
 					b,
 					r,
-					xy,
-					size,
+					base: projection([b.lon, b.lat])!,
+					// Marker size ~ √votes so area tracks turnout
+					size0: Math.max(5, Math.min(16, Math.sqrt(votes) / 4)),
 					color: cand ? shareFill(cand.partyCode, shares[0].pct) : '#888',
 					dim: !!selectedSlug && !b.results.some((x) => x.slug === selectedSlug)
 				};
 			})
-			.filter((s) => s.xy[0] > -20 && s.xy[0] < width + 20 && s.xy[1] > -20 && s.xy[1] < height + 20)
-			// Draw the selected booth last (on top); small booths over big ones
-			.sort((a, b) => (a.i === selectedBooth ? 1 : b.i === selectedBooth ? -1 : b.size - a.size));
+			// Small booths drawn over big ones; selected booth last (on top)
+			.sort((a, b) => (a.i === selectedBooth ? 1 : b.i === selectedBooth ? -1 : b.size0 - a.size0));
+	});
+	// Booths live in the composited path layer (positioned at drawT, moved with it during gestures):
+	// ~1,650 markers would otherwise each be updated on every animation frame
+	const boothPoints = $derived.by(() => {
+		const boost = Math.min(1.6, 0.8 + Math.log2(drawT.k) * 0.12); // a little bigger as you zoom in
+		const out = [];
+		for (const b of boothBase) {
+			const xy = drawT.apply(b.base);
+			if (onScreenXY(xy, margin)) out.push({ ...b, xy, size: b.size0 * boost });
+		}
+		return out;
 	});
 
 	// One label per suburb per district (on its largest piece), only if it fits on screen
-	const suburbLabels = $derived.by(() => {
+	const suburbLabelCandidates = $derived.by(() => {
 		const best = new Map<string, (typeof visiblePieces)[number]>();
 		for (const s of visiblePieces) {
 			const key = `${s.p.district_id}:${s.p.suburb_id}`;
 			const cur = best.get(key);
 			if (!cur || s.area > cur.area) best.set(key, s);
 		}
-		const minArea = 1400 / (k * k); // ≈ 37×37 px on screen
-		return [...best.values()]
-			.filter((s) => s.area > minArea && Number.isFinite(s.centroid[0]))
-			.map((s) => ({ ...s, xy: transform.apply(s.centroid) }));
+		return [...best.values()].filter((s) => Number.isFinite(s.centroid[0]));
 	});
-
-	const districtLabels = $derived(
-		districts
-			.filter((d) => d.area * k * k > 2600 && (!selected || d.p.slug !== selectedSlug) && onScreen(d.bounds))
-			.map((d) => ({ ...d, xy: transform.apply(d.centroid) }))
-	);
+	const suburbLabels = $derived.by(() => {
+		const minArea = 1400 / (k * k); // ≈ 37×37 px on screen
+		const out = [];
+		for (const s of suburbLabelCandidates) {
+			if (s.area <= minArea) continue;
+			const xy = transform.apply(s.centroid);
+			if (onScreenXY(xy, 0)) out.push({ i: s.i, name: s.p.suburb_name, xy });
+		}
+		return out;
+	});
+	const districtLabels = $derived.by(() => {
+		const out = [];
+		for (const d of districts) {
+			if (d.area * k * k <= 2600 || d.p.slug === selectedSlug) continue;
+			const xy = transform.apply(d.centroid);
+			if (onScreenXY(xy, 0)) out.push({ id: d.p.district_id, name: d.p.district_name, xy });
+		}
+		return out;
+	});
 
 	// ---- Zoom ----------------------------------------------------------------------
 	let hasZoomed = false;
+	let redrawFrame = 0;
 
-	function zoomToBounds([[x0, y0], [x1, y1]]: [[number, number], [number, number]], pad = 0.82) {
-		if (!zoomBehavior || !width) return;
-		const visibleHeight = Math.max(120, height - bottomInset);
-		const scale = Math.min(MAX_ZOOM, pad / Math.max((x1 - x0) / width, (y1 - y0) / visibleHeight));
-		const t = zoomIdentity
-			.translate(width / 2, visibleHeight / 2)
-			.scale(scale)
-			.translate(-(x0 + x1) / 2, -(y0 + y1) / 2);
-		// First zoom (e.g. opening a /district/<slug> link) jumps straight there; later ones animate
-		if (!hasZoomed) select(svgEl).call(zoomBehavior.transform, t);
-		else select(svgEl).transition().duration(750).call(zoomBehavior.transform, t);
+	function scheduleRedraw() {
+		if (redrawFrame) return;
+		redrawFrame = requestAnimationFrame(() => {
+			redrawFrame = 0;
+			drawT = transform;
+		});
+	}
+
+	function onZoom(t: ZoomTransform) {
+		transform = t;
+		// Re-project mid-gesture only when the cheap layer transform has drifted too far
+		const s = t.k / drawT.k;
+		const dx = Math.abs(t.x - s * drawT.x);
+		const dy = Math.abs(t.y - s * drawT.y);
+		if (s > 2 || s < 0.5 || dx > margin * 0.8 || dy > margin * 0.8) scheduleRedraw();
+	}
+
+	function go(t: ZoomTransform, animate = true) {
+		if (!zoomBehavior) return;
+		if (!hasZoomed || !animate) select(container).call(zoomBehavior.transform, t);
+		else select(container).transition().duration(650).call(zoomBehavior.transform, t);
 		hasZoomed = true;
 	}
 
+	function fitTransform([[x0, y0], [x1, y1]]: [number, number][], pad = 0.82) {
+		const visibleHeight = Math.max(120, height - bottomInset);
+		const scale = Math.min(MAX_ZOOM, pad / Math.max((x1 - x0) / width, (y1 - y0) / visibleHeight));
+		return { scale, visibleHeight, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 };
+	}
+
+	/**
+	 * Bring a district into view without ever zooming out: zoom in if it's too small to see well,
+	 * otherwise keep the zoom level and only pan (and only if it isn't already fully visible).
+	 */
+	function focusBounds(bounds: [number, number][]) {
+		if (!zoomBehavior || !width) return;
+		const { scale, visibleHeight, cx, cy } = fitTransform(bounds);
+		const cur = transform;
+		const k2 = Math.max(cur.k, scale);
+		const centred = zoomIdentity.translate(width / 2, visibleHeight / 2).scale(k2).translate(-cx, -cy);
+		if (k2 > cur.k * 1.02 || !hasZoomed) return go(centred);
+		const [[a0, a1], [b0, b1]] = [cur.apply(bounds[0]), cur.apply(bounds[1])];
+		const fullyVisible = a0 >= 0 && a1 >= 0 && b0 <= width && b1 <= visibleHeight;
+		if (!fullyVisible) go(centred);
+	}
+
+	/** Zoom back out to the whole state (only on an explicit reset) */
 	export function resetZoom() {
-		if (!zoomBehavior) return;
-		select(svgEl).transition().duration(750).call(zoomBehavior.transform, zoomIdentity);
+		go(zoomIdentity);
 	}
 
 	export function zoomToMelbourne() {
 		const a = projection(MELBOURNE[0])!;
 		const b = projection(MELBOURNE[1])!;
-		zoomToBounds(
+		const { scale, visibleHeight, cx, cy } = fitTransform(
 			[
 				[Math.min(a[0], b[0]), Math.min(a[1], b[1])],
 				[Math.max(a[0], b[0]), Math.max(a[1], b[1])]
 			],
 			0.95
 		);
+		go(zoomIdentity.translate(width / 2, visibleHeight / 2).scale(scale).translate(-cx, -cy));
 	}
 
 	onMount(() => {
-		zoomBehavior = d3zoom<SVGSVGElement, unknown>()
+		zoomBehavior = d3zoom<HTMLDivElement, unknown>()
 			.scaleExtent([1, MAX_ZOOM])
 			.on('start', (e) => {
 				// A pan/pinch dismisses a tapped (sticky) tooltip on touch screens
 				if (e.sourceEvent?.type === 'touchstart' || e.sourceEvent?.type === 'pointerdown') hover = null;
 			})
-			.on('zoom', (e) => (transform = e.transform));
-		select(svgEl).call(zoomBehavior).on('dblclick.zoom', null);
+			.on('zoom', (e) => onZoom(e.transform))
+			.on('end', () => scheduleRedraw());
+		select(container).call(zoomBehavior).on('dblclick.zoom', null);
 
 		const ro = new ResizeObserver(([entry]) => {
 			width = entry.contentRect.width;
 			height = entry.contentRect.height;
 		});
 		ro.observe(container);
-		return () => ro.disconnect();
+		return () => {
+			ro.disconnect();
+			cancelAnimationFrame(redrawFrame);
+		};
 	});
 
-	// Zoom to the selected district whenever the selection (or map size) changes
+	// Bring the selected district into view when the selection (or map size / mobile sheet) changes.
+	// Deselecting never zooms out; that's what the Reset view button is for.
 	$effect(() => {
-		if (!width || !zoomBehavior) return;
-		void bottomInset; // re-centre when the mobile sheet opens/closes
-		if (selected) zoomToBounds(selected.bounds);
-		else if (hasZoomed) resetZoom();
+		if (!width || !zoomBehavior || !selected) return;
+		const bounds = selected.bounds;
+		void bottomInset;
+		untrack(() => focusBounds(bounds));
 	});
 
 	// ---- Tooltip -------------------------------------------------------------------
@@ -308,62 +459,74 @@
 	);
 	const candidate = (slug: string, id: string) => data.results[slug]?.candidates.find((c) => c.id === id);
 
-	function fillFor(p: DistrictProps) {
-		return view === 'districts' ? marginFill(data.results[p.slug]) : 'var(--map-land)';
-	}
 </script>
 
-<div class="map" bind:this={container}>
+<div
+	class="map"
+	bind:this={container}
+	role="application"
+	aria-label="Map of Victorian Legislative Assembly districts"
+>
+	<!-- Path layers in their own <svg>, moved during gestures with a CSS transform: the browser
+	     composites it as one bitmap on the GPU instead of repainting thousands of paths per frame.
+	     It extends `margin` px past each edge so panning doesn't reveal unpainted space. -->
 	<!-- Clicking empty water deselects; keyboard users use Esc (handled in the layout) -->
-	<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+	<div
+		class="paths-layer"
+		style:left="{-margin}px"
+		style:top="{-margin}px"
+		style:width="{width + 2 * margin}px"
+		style:height="{height + 2 * margin}px"
+		style:transform={layerTransform}
+		style:transform-origin="{margin}px {margin}px"
+	>
+	<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 	<svg
 		bind:this={svgEl}
-		{width}
-		{height}
-		role="application"
-		aria-label="Map of Victorian Legislative Assembly districts"
+		width={width + 2 * margin}
+		height={height + 2 * margin}
+		viewBox="{-margin} {-margin} {width + 2 * margin} {height + 2 * margin}"
 		onclick={(e) => {
 			if (e.target === svgEl) onselectdistrict(null);
+			else suburbClick(e);
 		}}
+		onpointermove={suburbHover}
 	>
-		<defs>
-			<!-- Train badge: rounded square with a white train-front glyph. Metro = dark, V/Line = purple -->
-			{#each [['icon-metro', 'var(--station-metro)'], ['icon-vline', 'var(--station-vline)']] as [id, bg] (id)}
-				<symbol {id} viewBox="0 0 16 16">
-					<rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3.5" fill={bg} stroke="#fff" stroke-width="1.5" />
-					<rect x="4" y="2.6" width="8" height="8.6" rx="2" fill="#fff" />
-					<rect x="5.2" y="4" width="5.6" height="3" rx="0.7" fill={bg} />
-					<circle cx="6" cy="9.3" r="0.85" fill={bg} />
-					<circle cx="10" cy="9.3" r="0.85" fill={bg} />
-					<path d="M5.6 11.2 4.3 13.6M10.4 11.2 11.7 13.6" stroke="#fff" stroke-width="1.3" stroke-linecap="round" />
-				</symbol>
-			{/each}
-		</defs>
-		<g>
 			<!-- District fills -->
 			<g class="districts">
 				{#each districtShapes as d (d.p.district_id)}
 					<path
 						d={d.d}
-						fill={fillFor(d.p)}
+						fill={districtFills.get(d.p.slug)}
 						class:dim={selected && d.p.slug !== selectedSlug}
 						role="button"
 						tabindex="-1"
 						aria-label={d.p.district_name}
 						onclick={() => onselectdistrict(d.p.slug)}
 						onkeydown={(e) => e.key === 'Enter' && onselectdistrict(d.p.slug)}
-						onpointermove={(e) => (hover = { kind: 'district', p: d.p, ...pointer(e) })}
+						onpointermove={(e) => view !== 'suburbs' && (hover = { kind: 'district', p: d.p, ...pointer(e) })}
 						onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
 					/>
 				{/each}
 			</g>
 
 			<!-- Suburb pieces, clipped to their district -->
-			<g class="suburbs" class:on-color={view !== 'booths'} class:filled={view === 'suburbs'}>
+			{#if suburbChoropleth}
+				<g class="suburbs filled grouped">
+					{#each suburbChoropleth.fills as f (f.fill)}
+						<path d={f.d} fill={f.fill} />
+					{/each}
+					<path class="mesh" d={suburbChoropleth.outline} />
+					{#each highlightPieces as s (s.i)}
+						<path class="highlight" d={s.d} />
+					{/each}
+				</g>
+			{:else}
+			<g class="suburbs" class:on-color={view !== 'booths'}>
 				{#each visiblePieces as s (s.i)}
 					<path
 						d={s.d}
-						fill={pieceFillFor(s.p)}
+						fill="transparent"
 						class:highlight={s.p.suburb_id === highlightSuburb}
 						role="button"
 						tabindex="-1"
@@ -378,6 +541,7 @@
 					/>
 				{/each}
 			</g>
+			{/if}
 
 			<!-- District outlines on top so they are never hidden by suburb fills -->
 			<g class="outlines">
@@ -399,8 +563,10 @@
 						<path
 							class="rail-line {r.p.kind}"
 							d={r.d}
-							role="img"
+							role="button"
+							tabindex="-1"
 							aria-label="{r.p.line} line"
+							onkeydown={() => {}}
 							onpointermove={(e) => (hover = { kind: 'rail', line: r.p.line, lineKind: r.p.kind, ...pointer(e) })}
 							onclick={(e) => (hover = { kind: 'rail', line: r.p.line, lineKind: r.p.kind, ...pointer(e) })}
 							onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
@@ -408,7 +574,6 @@
 					{/each}
 				</g>
 			{/if}
-
 			<!-- Election-day booths (booths view): diamonds sized by votes, coloured by leader & margin -->
 			{#if boothPoints.length}
 				<g class="booths">
@@ -436,7 +601,24 @@
 					{/each}
 				</g>
 			{/if}
+	</svg>
+	</div>
 
+	<!-- Point layers (stations, labels), positioned from the live zoom every frame -->
+	<svg class="points-layer" {width} {height}>
+		<defs>
+			<!-- Train badge: rounded square with a white train-front glyph. Metro = dark, V/Line = purple -->
+			{#each [['icon-metro', 'var(--station-metro)'], ['icon-vline', 'var(--station-vline)']] as [id, bg] (id)}
+				<symbol {id} viewBox="0 0 16 16">
+					<rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3.5" fill={bg} stroke="#fff" stroke-width="1.5" />
+					<rect x="4" y="2.6" width="8" height="8.6" rx="2" fill="#fff" />
+					<rect x="5.2" y="4" width="5.6" height="3" rx="0.7" fill={bg} />
+					<circle cx="6" cy="9.3" r="0.85" fill={bg} />
+					<circle cx="10" cy="9.3" r="0.85" fill={bg} />
+					<path d="M5.6 11.2 4.3 13.6M10.4 11.2 11.7 13.6" stroke="#fff" stroke-width="1.3" stroke-linecap="round" />
+				</symbol>
+			{/each}
+		</defs>
 			<!-- Station icons on top of everything except labels -->
 			{#if stationPoints.length}
 				<g class="stations">
@@ -447,8 +629,10 @@
 							y={st.xy[1] - stationSize / 2}
 							width={stationSize}
 							height={stationSize}
-							role="img"
+							role="button"
+							tabindex="-1"
 							aria-label="{st.p.name} station"
+							onkeydown={() => {}}
 							onpointermove={(e) => (hover = { kind: 'station', p: st.p, ...pointer(e) })}
 							onclick={(e) => {
 								e.stopPropagation();
@@ -462,20 +646,27 @@
 
 			<!-- Labels -->
 			<g class="labels">
-				{#each districtLabels as d (d.p.district_id)}
-					<text class="district-label" x={d.xy[0]} y={d.xy[1]}>{d.p.district_name}</text>
+				{#each districtLabels as d (d.id)}
+					<text class="district-label" x={d.xy[0]} y={d.xy[1]}>{d.name}</text>
 				{/each}
 				{#each suburbLabels as s (s.i)}
-					<text class="suburb-label" x={s.xy[0]} y={s.xy[1]}>
-						{s.p.suburb_name}
-					</text>
+					<text class="suburb-label" x={s.xy[0]} y={s.xy[1]}>{s.name}</text>
 				{/each}
 				{#each stationPoints.filter((s) => s.label) as st (st.i)}
 					<text class="station-label" x={st.xy[0] + stationSize / 2 + 3} y={st.xy[1]}>{st.p.name}</text>
 				{/each}
 			</g>
-		</g>
 	</svg>
+
+	{#if k > 1.01 || selectedSlug || highlightSuburb || selectedBooth != null}
+		<button class="reset" onclick={onreset} title="Deselect and zoom out to the whole state">
+			<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+				<path d="M3 8a5 5 0 1 0 1.6-3.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+				<path d="M2.6 2.2v3.4H6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+			</svg>
+			Reset view
+		</button>
+	{/if}
 
 	{#if hover}
 		<div
@@ -550,13 +741,33 @@
 		overflow: hidden;
 		background: var(--map-water);
 	}
-	svg {
-		display: block;
+	.map {
 		cursor: grab;
 		touch-action: none;
 	}
-	svg:active {
+	.map:active {
 		cursor: grabbing;
+	}
+	/* Moved with a CSS transform during gestures (no re-projection). Deliberately NOT promoted with
+	   `will-change: transform`: Chrome mis-paints a promoted layer that extends past the map's
+	   clipped edges (only a thin strip renders). Repainting is cheap now that the suburbs view draws
+	   ~40 grouped paths rather than ~5,600 individual ones. */
+	.paths-layer {
+		position: absolute;
+	}
+	.paths-layer svg {
+		display: block;
+	}
+	.points-layer {
+		position: absolute;
+		inset: 0;
+		display: block;
+		overflow: visible;
+		pointer-events: none; /* only its markers take events; the paths below get the rest */
+	}
+	.points-layer :global(rect),
+	.points-layer :global(use) {
+		pointer-events: auto;
 	}
 	path {
 		vector-effect: non-scaling-stroke;
@@ -567,7 +778,7 @@
 		transition: opacity 0.2s;
 	}
 	.districts path:hover {
-		filter: brightness(0.95);
+		opacity: 0.88;
 	}
 	.districts path.dim {
 		opacity: 0.55;
@@ -582,11 +793,25 @@
 		stroke: rgba(255, 255, 255, 0.85);
 	}
 	.suburbs path:hover {
-		filter: brightness(1.12);
+		stroke: var(--ink);
 		stroke-dasharray: none;
 	}
 	.suburbs:not(.filled) path:hover {
 		fill: rgba(255, 255, 255, 0.35);
+	}
+	.suburbs.grouped path {
+		pointer-events: none; /* hit-testing is done in JS for this layer */
+	}
+	.suburbs.grouped .mesh {
+		fill: none;
+		stroke: var(--surface);
+		stroke-width: 0.5px;
+		stroke-opacity: 0.7;
+	}
+	.suburbs.grouped .highlight {
+		fill: rgba(255, 213, 74, 0.6);
+		stroke: #8a6d00;
+		stroke-width: 1.5px;
 	}
 	.suburbs.filled path {
 		stroke-dasharray: none;
@@ -630,7 +855,6 @@
 	}
 	.stations use {
 		cursor: default;
-		filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.35));
 	}
 	.stations use:hover {
 		transform-box: fill-box;
@@ -678,6 +902,28 @@
 		font-size: 10.5px;
 		font-weight: 600;
 		text-anchor: start !important;
+	}
+	.reset {
+		position: absolute;
+		top: 10px;
+		right: 10px;
+		z-index: 4;
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 7px 12px;
+		min-height: 36px;
+		border: 1px solid var(--border);
+		border-radius: 999px;
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 13px;
+		font-weight: 600;
+		box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+		cursor: pointer;
+	}
+	.reset:hover {
+		border-color: var(--ink-2);
 	}
 	.tooltip {
 		position: absolute;

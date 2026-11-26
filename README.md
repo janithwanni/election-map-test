@@ -102,6 +102,16 @@ src/lib/ui/        DistrictPanel, SuburbResults, PreferenceFlow, Search, Legend
 src/routes/        +layout.svelte holds the app; /district/[slug] selects a district
 ```
 
+### Map behaviour and performance
+
+- **Zoom rules:** selecting a district zooms in (or pans) to it but never zooms out. Deselecting (×, Esc, clicking the water) leaves the zoom alone. Only **Reset view** (top-right of the map) or **Whole state** zooms back out.
+- **Two transforms:** `transform` is the live zoom; `drawT` is the zoom the paths were last projected at. During a gesture or animation the path layer is moved with one CSS transform (no re-projection). Paths are re-projected when the gesture ends, or mid-gesture if the scale changes more than 2× or the pan exceeds the pre-drawn margin.
+- **Re-projection is lean:** d3's adaptive resampling and antimeridian pre-clipping are turned off (neither is needed for Victoria), points closer than about 0.7 px are dropped, and coordinates are rounded to 1 decimal place.
+- **Suburbs view:** about 5,600 pieces are merged into one path per (quantised) fill colour plus one boundary path. The suburb under the pointer is found in JS (bounding box, then `geoContains`).
+- **Precomputed state:** fills, booth styles and point base positions are computed once per view or selection, never per frame. Booth markers move with the path layer.
+- **No `will-change` on the path layer:** Chrome mis-paints a promoted layer that extends past the map's clipped edges.
+- **Measured** with Playwright and 4× CPU throttling: the 95th-percentile frame while zooming is about 18 ms in every view (it was 69–280 ms). Selecting districts, suburbs and booths causes no long tasks.
+
 The map uses **geometric zoom**: paths are re-projected with the zoom applied and clipped to the viewport. It does not scale an SVG group, because at the 100×+ zoom needed for inner-city districts, state-wide paths overflow the browser's rasteriser.
 
 ## Attribution
