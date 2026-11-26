@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import ElectionMap from '#lib/map/ElectionMap.svelte';
+	import ElectionMap, { type ColorMode } from '#lib/map/ElectionMap.svelte';
 	import DistrictPanel from '#lib/ui/DistrictPanel.svelte';
 	import Search from '#lib/ui/Search.svelte';
 	import Legend from '#lib/ui/Legend.svelte';
@@ -18,7 +18,9 @@
 
 	let highlightSuburb = $state<string | null>(null);
 	let showAllSuburbs = $state(false);
-	let colorByResult = $state(true);
+	let colorMode = $state<ColorMode>('district');
+	let showRail = $state(true);
+	let showBooths = $state(false);
 	let map: ElectionMap | undefined = $state();
 
 	function selectDistrict(slug: string | null) {
@@ -53,8 +55,17 @@
 		<div class="controls">
 			<button onclick={() => map?.zoomToMelbourne()}>Metro Melbourne</button>
 			<button onclick={() => (selected ? selectDistrict(null) : map?.resetZoom())}>Whole state</button>
-			<label><input type="checkbox" bind:checked={colorByResult} /> Colour by result</label>
-			<label><input type="checkbox" bind:checked={showAllSuburbs} /> Show all suburbs</label>
+			<label class="select">
+				Colour by
+				<select bind:value={colorMode}>
+					<option value="district">District result</option>
+					<option value="suburb">Suburb (election-day booths)</option>
+					<option value="none">Nothing</option>
+				</select>
+			</label>
+			<label><input type="checkbox" bind:checked={showRail} /> Train lines</label>
+			<label><input type="checkbox" bind:checked={showBooths} /> Booths</label>
+			<label><input type="checkbox" bind:checked={showAllSuburbs} disabled={colorMode === 'suburb'} /> All suburbs</label>
 		</div>
 	</header>
 
@@ -65,18 +76,20 @@
 			{selectedSlug}
 			{highlightSuburb}
 			{showAllSuburbs}
-			{colorByResult}
+			{colorMode}
+			{showRail}
+			{showBooths}
 			onselectdistrict={selectDistrict}
 			onselectsuburb={selectSuburb}
 		/>
-		{#if colorByResult}
-			<div class="legend-pos"><Legend results={election.results} /></div>
+		{#if colorMode !== 'none'}
+			<div class="legend-pos"><Legend results={election.results} mode={colorMode} {showRail} {showBooths} /></div>
 		{/if}
 		{#if !selected}
 			<p class="hint">Click a district to see its suburbs and preference flows · scroll to zoom · drag to pan</p>
 		{/if}
 		<footer class="attribution">
-			Boundaries: Vicmap Admin (DEECA) · Results: Victorian Electoral Commission · CC BY 4.0
+			Boundaries: Vicmap Admin (DEECA) · Rail: Dept of Transport (current network) · Results: Victorian Electoral Commission · CC BY 4.0
 		</footer>
 	</main>
 
@@ -84,6 +97,7 @@
 		<div class="panel-area">
 			<DistrictPanel
 				district={selected}
+				data={election}
 				result={election.results[selected.slug]}
 				{highlightSuburb}
 				onselectsuburb={(id) => (highlightSuburb = id)}
@@ -108,6 +122,8 @@
 		--map-land: #f7f6f2;
 		--district-stroke: #4a5866;
 		--suburb-stroke: #8b98a5;
+		--rail: #22252a;
+		--no-data: #e4e6e9;
 		color-scheme: light;
 	}
 	@media (prefers-color-scheme: dark) {
@@ -123,6 +139,8 @@
 			--map-land: #2a323c;
 			--district-stroke: #aab6c2;
 			--suburb-stroke: #6f7c89;
+			--rail: #f1f3f5;
+			--no-data: #333b45;
 			color-scheme: dark;
 		}
 	}
@@ -185,6 +203,15 @@
 	}
 	.controls button:hover {
 		border-color: var(--ink-2);
+	}
+	.controls select {
+		margin-left: 4px;
+		padding: 5px 6px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 13px;
 	}
 	.controls label {
 		display: flex;

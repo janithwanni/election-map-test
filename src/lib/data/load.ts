@@ -2,7 +2,17 @@ import { feature } from 'topojson-client';
 import { geoArea } from 'd3-geo';
 import type { FeatureCollection, MultiPolygon, Polygon } from 'geojson';
 import type { Topology, GeometryCollection } from 'topojson-specification';
-import type { DistrictProps, ElectionData, IndexEntry, SuburbPieceProps, DistrictResult } from './types';
+import type {
+	Booth,
+	DistrictProps,
+	DistrictResult,
+	ElectionData,
+	IndexEntry,
+	RailLineProps,
+	StationProps,
+	SuburbPieceProps
+} from './types.ts';
+import { aggregateBooths } from './booths.ts';
 
 type Fetch = typeof fetch;
 
@@ -14,12 +24,16 @@ export async function loadElectionData(fetchFn: Fetch, url: (file: string) => st
 		return res.json();
 	};
 
-	const [topo, index, results] = await Promise.all([
+	const [topo, index, results, rail, boothData] = await Promise.all([
 		get<Topology<{ districts: GeometryCollection<DistrictProps>; suburbPieces: GeometryCollection<SuburbPieceProps> }>>(
 			'vic-2022.topo.json'
 		),
 		get<IndexEntry[]>('districts-index.json'),
-		get<Record<string, DistrictResult>>('results-2022.json')
+		get<Record<string, DistrictResult>>('results-2022.json'),
+		get<Topology<{ lines: GeometryCollection<RailLineProps>; stations: GeometryCollection<StationProps> }>>(
+			'rail.topo.json'
+		),
+		get<{ booths: Booth[] }>('booths-2022.json')
 	]);
 
 	return {
@@ -27,7 +41,11 @@ export async function loadElectionData(fetchFn: Fetch, url: (file: string) => st
 		pieces: fixWinding(feature(topo, topo.objects.suburbPieces) as ElectionData['pieces']),
 		index,
 		indexBySlug: new Map(index.map((d) => [d.slug, d])),
-		results
+		results,
+		railLines: feature(rail, rail.objects.lines) as ElectionData['railLines'],
+		stations: feature(rail, rail.objects.stations) as ElectionData['stations'],
+		booths: boothData.booths,
+		pieceResults: aggregateBooths(boothData.booths)
 	};
 }
 

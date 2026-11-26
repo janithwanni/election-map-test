@@ -4,6 +4,10 @@
 //   vec-2022-indicative/<slug>.xls(x) – VEC's indicative *full* distribution, published for seats
 //                                       where the official count stopped early (absolute majority,
 //                                       or >2 candidates remaining)
+//   vec-2022-2cp-booth/<slug>.html    – two-candidate-preferred count by voting centre
+//   vec-2022-voting-centres.xlsx      – every 2022 voting centre with latitude/longitude
+//   vec-2022-district-results.xlsx    – first preferences by polling place and vote type
+//   vec-2022-tpp.xlsx                 – ALP v Coalition two-party-preferred by district
 // Files already on disk are skipped, so re-running only fetches what is missing.
 import { mkdir, writeFile, access } from 'node:fs/promises';
 
@@ -14,6 +18,7 @@ const INDICATIVE = `${SITE}/results/electoral-statistics/state-election-statisti
 const EXTRA_DISTRICTS = {
 	narracan: '/results/state-election-results/state-by-elections-timeline/narracan-district-supplementary-election-results'
 };
+const VOTING_CENTRES_PAGE = `${SITE}/electoral-boundaries/download-boundary-maps`;
 const UA = { 'User-Agent': 'Mozilla/5.0 (election-map data build)' };
 const DELAY_MS = 400;
 
@@ -35,12 +40,25 @@ async function get(url, binary = false) {
 	return binary ? Buffer.from(await res.arrayBuffer()) : res.text();
 }
 
-for (const d of ['vec-2022-district', 'vec-2022-dop', 'vec-2022-indicative']) {
+for (const d of ['vec-2022-district', 'vec-2022-dop', 'vec-2022-indicative', 'vec-2022-2cp-booth']) {
 	await mkdir(`data/raw/${d}`, { recursive: true });
 }
 
 // ---- District + distribution pages ------------------------------------------
 const indexHtml = await get(INDEX);
+
+// Spreadsheets linked from the results index page
+const sheets = [
+	{ label: 'Two-party-preferred results - all districts', file: 'vec-2022-tpp.xlsx' },
+	{ label: 'spreadsheet of all 2022 district results', file: 'vec-2022-district-results.xlsx' } // first prefs by polling place
+];
+for (const { label, file } of sheets) {
+	if (await exists(`data/raw/${file}`)) continue;
+	const m = indexHtml.match(new RegExp(`href="([^"]+\\.xlsx)"[^>]*>\\s*${label}`, 'i'));
+	if (!m) throw new Error(`Could not find link for "${label}"`);
+	await writeFile(`data/raw/${file}`, await get(SITE + m[1], true));
+	console.log(`  wrote data/raw/${file}`);
+}
 const links = new Map(
 	[
 		...indexHtml.matchAll(
@@ -56,6 +74,7 @@ for (const [slug, path] of links) {
 	n++;
 	const districtFile = `data/raw/vec-2022-district/${slug}.html`;
 	const dopFile = `data/raw/vec-2022-dop/${slug}.html`;
+	const boothFile = `data/raw/vec-2022-2cp-booth/${slug}.html`;
 	let districtHtml;
 	if (!(await exists(districtFile))) {
 		districtHtml = await get(SITE + path);
@@ -67,6 +86,14 @@ for (const [slug, path] of links) {
 		const dist = districtHtml.match(/id="DistributionsLink" href="([^"]+)"/);
 		if (dist) {
 			await writeFile(dopFile, await get(SITE + dist[1]));
+			await sleep(DELAY_MS);
+		}
+	}
+	if (!(await exists(boothFile))) {
+		districtHtml ??= await (await import('node:fs/promises')).readFile(districtFile, 'utf8');
+		const twoCp = districtHtml.match(/id="TwoCPLink" href="([^"]+)"/);
+		if (twoCp) {
+			await writeFile(boothFile, await get(SITE + twoCp[1]));
 			await sleep(DELAY_MS);
 		}
 	}
@@ -89,5 +116,15 @@ for (const [, href, ext, label] of indLinks) {
 	await writeFile(out, await get(SITE + href, true));
 	console.log(`  indicative: ${m[1]}`);
 	await sleep(DELAY_MS);
+}
+// ---- Voting centre locations (2022) ------------------------------------------
+if (!(await exists('data/raw/vec-2022-voting-centres.xlsx'))) {
+	const html = await get(VOTING_CENTRES_PAGE);
+	// The first "Voting centre locations" link follows the "2022 State election" heading
+	const section = html.slice(html.indexOf('2022 State election'));
+	const m = section.match(/href="(\/-\/media\/[^"]+\.xlsx)"[^>]*>\s*Voting centre locations/i);
+	if (!m) throw new Error('Could not find the 2022 voting centre locations link');
+	await writeFile('data/raw/vec-2022-voting-centres.xlsx', await get(SITE + m[1], true));
+	console.log('  wrote data/raw/vec-2022-voting-centres.xlsx');
 }
 console.log('Done.');

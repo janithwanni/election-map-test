@@ -1,5 +1,6 @@
 import { interpolateRgb } from 'd3-interpolate';
-import type { DistrictResult, PartyCode } from './types';
+import type { DistrictResult, PartyCode, PieceResult } from './types.ts';
+import { tcpShares } from './booths.ts';
 
 // Conventional Australian party hues. Nationals and Greens are both green by convention, so they
 // are separated by lightness, and every use of these colours is paired with the party code text.
@@ -39,6 +40,19 @@ export function marginFill(result: DistrictResult | undefined): string {
 	const t = 0.25 + 0.75 * Math.min(1, Math.max(0, (pct - 50) / 25));
 	return interpolateRgb(NEUTRAL, partyColor(winner.partyCode))(t);
 }
+
+/** Choropleth fill for a suburb piece from its election-day booths (same scale as marginFill) */
+export function pieceFill(piece: PieceResult | undefined, result: DistrictResult | undefined): string {
+	if (!piece || !result || piece.formal === 0) return NO_DATA;
+	const [lead] = tcpShares(piece.tcp);
+	const cand = result.candidates.find((c) => c.id === lead.id);
+	if (!cand) return NO_DATA;
+	const t = 0.25 + 0.75 * Math.min(1, Math.max(0, (lead.pct - 50) / 25));
+	return interpolateRgb(NEUTRAL, partyColor(cand.partyCode))(t);
+}
+
+/** Fill for suburb pieces without a booth */
+export const NO_DATA = 'var(--no-data)';
 
 export function winnerOf(result: DistrictResult | undefined) {
 	return result?.candidates.find((c) => c.id === result.winner);

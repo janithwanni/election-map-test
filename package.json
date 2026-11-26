@@ -14,10 +14,12 @@
 		"prepare": "svelte-kit sync || echo ''",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
-		"data:fetch": "node scripts/fetch-geo.mjs && node scripts/fetch-results.mjs",
+		"data:fetch": "node scripts/fetch-geo.mjs && node scripts/fetch-results.mjs && node scripts/fetch-rail.mjs",
 		"data:geo": "node scripts/build-geo.mjs",
 		"data:results": "node scripts/build-results.mjs",
-		"data": "npm run data:geo && npm run data:results"
+		"data": "npm run data:geo && npm run data:results && npm run data:booths && npm run data:rail",
+		"data:rail": "node --max-old-space-size=4096 scripts/build-rail.mjs",
+		"data:booths": "node scripts/build-booths.mjs"
 	},
 	"devDependencies": {
 		"@sveltejs/adapter-static": "^4.0.1",
