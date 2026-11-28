@@ -7,25 +7,73 @@
 	import DistrictPanel from '#lib/ui/DistrictPanel.svelte';
 	import Search from '#lib/ui/Search.svelte';
 	import Legend from '#lib/ui/Legend.svelte';
+	import { withYear } from '#lib/data/load.ts';
+	import { PARTY_LABELS, swingScale, type CompareMetric } from '#lib/data/parties.ts';
+	import { byParty, partyPct } from '#lib/data/booths.ts';
+	import type { PartyCode } from '#lib/data/types.ts';
 	import type { LayoutProps } from './$types';
 
 	let { data, children }: LayoutProps = $props();
 	const election = $derived(data.election);
 
 	const VIEWS: { id: ResultsView; label: string; hint: string }[] = [
-		{ id: 'districts', label: 'Districts', hint: 'Final result in each electoral district' },
+		{ id: 'districts', label: 'Districts', hint: 'Result in each electoral district' },
 		{ id: 'suburbs', label: 'Suburbs', hint: 'Election-day booth votes added up by suburb' },
 		{ id: 'booths', label: 'Booths', hint: 'Each election-day voting centre' }
 	];
 
-	// Selected district and view both live in the URL (/district/<slug>?view=booths) so any view
-	// can be linked or bookmarked
+	type Mode = '2022' | '2026' | 'compare';
+	const MODES: { id: Mode; label: string; hint: string }[] = [
+		{ id: '2022', label: '2022', hint: '2022 state election: final results' },
+		{ id: '2026', label: '2026', hint: '2026 state election: provisional count' },
+		{ id: 'compare', label: 'Compare', hint: 'What changed between 2022 and 2026' }
+	];
+	// Parties offered for the swing map: the main parties, plus any other party leading a 2026 seat
+	const SWING_PARTIES: PartyCode[] = ['ALP', 'LIB', 'NAT', 'GRN', 'ONP', 'IND'];
+
+	// Selected district, view, election and compare metric all live in the URL
+	// (/district/<slug>?view=booths&year=compare&swing=GRN) so any view can be linked or bookmarked
 	const selectedSlug = $derived(page.params.slug ?? null);
 	const selected = $derived(selectedSlug ? election.indexBySlug.get(selectedSlug) : undefined);
 	const view = $derived.by<ResultsView>(() => {
 		const v = page.url.searchParams.get('view');
 		return v === 'suburbs' || v === 'booths' ? v : 'districts';
 	});
+	const mode = $derived.by<Mode>(() => {
+		const y = page.url.searchParams.get('year');
+		return y === '2022' || y === 'compare' ? y : '2026';
+	});
+	/** Requested compare metric (URL); 'changed' only applies to whole districts */
+	const metricParam = $derived.by<CompareMetric>(() => {
+		const m = page.url.searchParams.get('swing')?.toUpperCase();
+		return m && (SWING_PARTIES as string[]).includes(m) ? (m as PartyCode) : 'changed';
+	});
+	const metric = $derived<CompareMetric>(view !== 'districts' && metricParam === 'changed' ? 'ALP' : metricParam);
+
+	// The results shown: 2022, or the 2026 count (also the "after" side of a comparison)
+	const shown = $derived(withYear(election, mode === '2022' ? 2022 : 2026));
+	// One swing scale for every view, fitted to the district-level swings of the chosen party
+	const swingMax = $derived.by(() => {
+		if (metric === 'changed') return undefined;
+		const before = election.years[2022].results;
+		const after = election.years[2026].results;
+		return swingScale(
+			Object.keys(after).map((slug) => {
+				const a = partyPct(byParty(after[slug].rounds[0]?.totals, after[slug]), metric);
+				const b = before[slug] ? partyPct(byParty(before[slug].rounds[0]?.totals, before[slug]), metric) : null;
+				return a == null || b == null ? null : a - b;
+			})
+		);
+	});
+	const compare = $derived(mode === 'compare' ? { metric, prev: election.years[2022], max: swingMax } : null);
+	const live = $derived(mode !== '2022' ? election.years[2026].meta : undefined);
+	const liveTime = $derived.by(() => {
+		const t = live?.latestUpdate?.match(/(\d{1,2}):(\d{2}):\d{2}$/);
+		if (!t) return null;
+		const h = Number(t[1]);
+		return `${((h + 11) % 12) + 1}:${t[2]}${h < 12 ? 'am' : 'pm'}`;
+	});
+	const liveDay = $derived(live?.latestUpdate?.replace(/^\w+, /, '').replace(/ \d{1,2}:\d{2}:\d{2}$/, ''));
 
 	let highlightSuburb = $state<string | null>(null);
 	let selectedBooth = $state<number | null>(null);
@@ -49,14 +97,30 @@
 		return () => mq.removeEventListener('change', on);
 	});
 
-	function href(slug: string | null, v: ResultsView = view) {
+	function href(slug: string | null, v: ResultsView = view, m: Mode = mode, met: CompareMetric = metricParam) {
 		const path = slug ? resolve('/district/[slug]', { slug }) : resolve('/');
-		return v === 'districts' ? path : `${path}?view=${v}`;
+		const q = new URLSearchParams();
+		if (v !== 'districts') q.set('view', v);
+		if (m !== '2026') q.set('year', m);
+		if (m === 'compare' && met !== 'changed') q.set('swing', met);
+		const qs = q.toString();
+		return qs ? `${path}?${qs}` : path;
 	}
 
 	function setView(v: ResultsView) {
 		if (v === view) return;
 		goto(href(selectedSlug, v), { reset: false, replace: true });
+	}
+
+	function setMode(m: Mode) {
+		if (m === mode) return;
+		// Booth indices differ between elections
+		selectedBooth = null;
+		goto(href(selectedSlug, view, m), { reset: false, replace: true });
+	}
+
+	function setMetric(met: CompareMetric) {
+		goto(href(selectedSlug, view, mode, met), { reset: false, replace: true });
 	}
 
 	function selectDistrict(slug: string | null) {
@@ -65,7 +129,7 @@
 		if (slug && highlightSuburb && !election.indexBySlug.get(slug)?.suburbs.some((s) => s.id === highlightSuburb)) {
 			highlightSuburb = null;
 		}
-		if (selectedBooth != null && !election.booths[selectedBooth].results.some((r) => r.slug === slug)) {
+		if (selectedBooth != null && !shown.booths[selectedBooth]?.results.some((r) => r.slug === slug)) {
 			selectedBooth = null;
 		}
 		if (!slug) {
@@ -106,7 +170,7 @@
 	<meta name="theme-color" content="#1d2733" />
 	<meta
 		name="description"
-		content="Interactive map of the 2022 Victorian state election: districts, suburbs, booths, preference flows and train lines."
+		content="Interactive map of the 2026 and 2022 Victorian state elections: districts, suburbs, booths, swings, preference flows and train lines."
 	/>
 </svelte:head>
 <svelte:window {onkeydown} bind:innerHeight />
@@ -114,7 +178,15 @@
 <div class="app" class:with-panel={!!selected}>
 	<header class="toolbar">
 		<div class="title-row">
-			<h1>Victorian Election 2022 <span>Results map</span></h1>
+			<h1>
+				Victorian Election {mode === '2022' ? '2022' : mode === 'compare' ? '2022 → 2026' : '2026'}
+				<span>Results map</span>
+			</h1>
+			{#if live}
+				<span class="live" title="VEC's provisional count, last updated {live.latestUpdate}">
+					<i></i>Provisional count{liveTime ? ` · VEC ${liveTime}${liveDay ? ` ${liveDay}` : ''}` : ''}
+				</span>
+			{/if}
 			<button
 				class="options-toggle"
 				aria-expanded={optionsOpen}
@@ -124,6 +196,33 @@
 				{optionsOpen ? 'Done' : 'Options'}
 			</button>
 		</div>
+
+		<div class="view-switch" role="radiogroup" aria-label="Election">
+			<span class="view-label">Election</span>
+			{#each MODES as m (m.id)}
+				<button
+					role="radio"
+					aria-checked={mode === m.id}
+					class:active={mode === m.id}
+					title={m.hint}
+					onclick={() => setMode(m.id)}
+				>
+					{m.label}
+				</button>
+			{/each}
+		</div>
+
+		{#if mode === 'compare'}
+			<label class="metric">
+				<span class="view-label">Colour by</span>
+				<select value={metric} onchange={(e) => setMetric(e.currentTarget.value as CompareMetric)}>
+					{#if view === 'districts'}<option value="changed">Seats changing hands</option>{/if}
+					{#each SWING_PARTIES as code (code)}
+						<option value={code}>Swing to {PARTY_LABELS[code]} (first preferences)</option>
+					{/each}
+				</select>
+			</label>
+		{/if}
 
 		<div class="view-switch" role="radiogroup" aria-label="Show results by">
 			<span class="view-label">Results by</span>
@@ -162,7 +261,8 @@
 	<main class="map-area">
 		<ElectionMap
 			bind:this={map}
-			data={election}
+			data={shown}
+			{compare}
 			{selectedSlug}
 			{highlightSuburb}
 			{showAllSuburbs}
@@ -176,7 +276,7 @@
 			onreset={resetView}
 		/>
 		<div class="legend-pos" class:raised={!!selected}>
-			<Legend results={election.results} {view} {showRail} collapsible={isMobile} />
+			<Legend data={shown} {view} {showRail} {compare} collapsible={isMobile} />
 		</div>
 		{#if !selected}
 			<p class="hint">
@@ -202,8 +302,9 @@
 			</button>
 			<DistrictPanel
 				district={selected}
-				data={election}
-				result={election.results[selected.slug]}
+				data={shown}
+				result={shown.results[selected.slug]}
+				{compare}
 				{view}
 				{highlightSuburb}
 				{selectedBooth}
@@ -310,6 +411,35 @@
 	}
 	.options-toggle {
 		display: none;
+	}
+	.live {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 12px;
+		color: var(--ink-2);
+		white-space: nowrap;
+	}
+	.live i {
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: #d7263d;
+		box-shadow: 0 0 0 3px rgba(215, 38, 61, 0.18);
+	}
+	.metric {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+	}
+	.metric select {
+		font: inherit;
+		font-size: 13px;
+		padding: 5px 6px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--surface);
+		color: var(--ink);
 	}
 	.view-switch {
 		display: flex;
@@ -458,6 +588,17 @@
 			flex: 1;
 			min-height: 38px;
 			font-size: 14px;
+		}
+		.live {
+			display: none;
+		}
+		.metric {
+			width: 100%;
+		}
+		.metric select {
+			flex: 1;
+			min-height: 38px;
+			font-size: 16px;
 		}
 		.search-wrap {
 			width: 100%;

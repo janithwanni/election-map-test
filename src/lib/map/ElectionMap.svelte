@@ -10,9 +10,21 @@
 	import { zoom as d3zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
 	import { select } from 'd3-selection';
 	import 'd3-transition';
-	import type { Booth, DistrictProps, ElectionData, StationProps, SuburbPieceProps } from '#lib/data/types.ts';
-	import { fmt, marginFill, partyColor, pieceFill, shareFill, winnerOf } from '#lib/data/parties.ts';
-	import { pieceKey, tcpShares } from '#lib/data/booths.ts';
+	import type { Booth, DistrictProps, ElectionData, StationProps, SuburbPieceProps, YearData } from '#lib/data/types.ts';
+	import {
+		changedFill,
+		fmt,
+		leadFill,
+		marginFill,
+		partyColor,
+		pieceFill,
+		signed,
+		swingFill,
+		winnerOf,
+		PARTY_LABELS,
+		type CompareMetric
+	} from '#lib/data/parties.ts';
+	import { boothFormal, byParty, leadOf, matchBooth, partyPct, pieceKey } from '#lib/data/booths.ts';
 
 	type Props = {
 		data: ElectionData;
@@ -23,6 +35,8 @@
 		showRail: boolean;
 		/** Index into data.booths */
 		selectedBooth: number | null;
+		/** Compare with an earlier election: colour by seats changing hands or one party's swing */
+		compare?: { metric: CompareMetric; prev: YearData; max?: number } | null;
 		/** Pixels covered at the bottom of the map (mobile bottom sheet); zooms centre above it */
 		bottomInset?: number;
 		onselectdistrict: (slug: string | null) => void;
@@ -39,6 +53,7 @@
 		view,
 		showRail,
 		selectedBooth,
+		compare = null,
 		bottomInset = 0,
 		onselectdistrict,
 		onselectsuburb,
@@ -149,16 +164,50 @@
 		return b[0] >= -pad && a[0] <= width + pad && b[1] >= -pad && a[1] <= height + pad;
 	}
 
+	// ---- Compare: first-preference swing to one party ----------------------------------
+	/** Swing (points) to `code` between two first-preference vote sets */
+	function swingBetween(
+		code: string,
+		beforeFp: Record<string, number> | null | undefined,
+		beforeResult: ElectionData['results'][string] | undefined,
+		afterFp: Record<string, number> | null | undefined,
+		afterResult: ElectionData['results'][string] | undefined
+	) {
+		const b = partyPct(byParty(beforeFp, beforeResult), code as never);
+		const a = partyPct(byParty(afterFp, afterResult), code as never);
+		return a == null || b == null ? null : a - b;
+	}
+	const districtSwing = (slug: string) => {
+		if (!compare || compare.metric === 'changed') return null;
+		const before = compare.prev.results[slug];
+		const after = data.results[slug];
+		return swingBetween(compare.metric, before?.rounds[0]?.totals, before, after?.rounds[0]?.totals, after);
+	};
+	const pieceSwing = (slug: string, suburbId: string) => {
+		if (!compare || compare.metric === 'changed') return null;
+		const before = compare.prev.pieceResults.get(pieceKey(slug, suburbId));
+		const after = data.pieceResults.get(pieceKey(slug, suburbId));
+		if (!before || !after) return null;
+		return swingBetween(compare.metric, before.fp, compare.prev.results[slug], after.fp, data.results[slug]);
+	};
+
 	// ---- Fills: computed once per view/data, never per frame ------------------------
 	const districtFills = $derived(
 		new Map(
-			districts.map((d) => [d.p.slug, view === 'districts' ? marginFill(data.results[d.p.slug]) : 'var(--map-land)'])
+			districts.map((d) => {
+				const slug = d.p.slug;
+				if (view !== 'districts') return [slug, 'var(--map-land)'];
+				if (!compare) return [slug, marginFill(data.results[slug])];
+				if (compare.metric === 'changed') return [slug, changedFill(compare.prev.results[slug], data.results[slug])];
+				return [slug, swingFill(compare.metric, districtSwing(slug), compare.max)];
+			})
 		)
 	);
 	const pieceFills = $derived.by(() => {
 		if (view !== 'suburbs') return null;
 		return pieces.map((s) => {
 			const slug = districtSlug(s.p.district_id);
+			if (compare && compare.metric !== 'changed') return swingFill(compare.metric, pieceSwing(slug, s.p.suburb_id), compare.max);
 			return pieceFill(data.pieceResults.get(pieceKey(slug, s.p.suburb_id)), data.results[slug]);
 		});
 	});
@@ -271,9 +320,16 @@
 			.map((b, i) => {
 				// Colour by the selected district's count if the booth served it, else its first district
 				const r = b.results.find((x) => x.slug === selectedSlug) ?? b.results[0];
-				const shares = tcpShares(r.tcp);
-				const votes = shares.reduce((a, x) => a + x.votes, 0);
-				const cand = data.results[r.slug]?.candidates.find((c) => c.id === shares[0]?.id);
+				const votes = boothFormal(r);
+				const lead = leadOf(r.tcp, r.fp);
+				let color = lead ? leadFill(lead, data.results[r.slug]) : '#888';
+				if (compare && compare.metric !== 'changed') {
+					const prev = matchBooth(b, r.slug, compare.prev.booths);
+					const swing = prev
+						? swingBetween(compare.metric, prev.result.fp, compare.prev.results[r.slug], r.fp, data.results[r.slug])
+						: null;
+					color = swingFill(compare.metric, swing, compare.max);
+				}
 				return {
 					i,
 					b,
@@ -281,7 +337,7 @@
 					base: projection([b.lon, b.lat])!,
 					// Marker size ~ √votes so area tracks turnout
 					size0: Math.max(5, Math.min(16, Math.sqrt(votes) / 4)),
-					color: cand ? shareFill(cand.partyCode, shares[0].pct) : '#888',
+					color,
 					dim: !!selectedSlug && !b.results.some((x) => x.slug === selectedSlug)
 				};
 			})
@@ -684,15 +740,28 @@
 				<strong>{hover.b.name} voting centre</strong>
 				<span class="muted">{hover.b.venue}{hover.b.suburb_name ? ` · ${hover.b.suburb_name}` : ''}</span>
 				{#each hover.b.results as r (r.slug)}
-					{@const shares = tcpShares(r.tcp)}
-					<span class="muted small">{data.indexBySlug.get(r.slug)?.name} District · election day</span>
-					{#each shares as sh (sh.id)}
+					{@const lead = leadOf(r.tcp, r.fp)}
+					<span class="muted small">
+						{data.indexBySlug.get(r.slug)?.name} District · election day{lead?.kind === 'fp' ? ' · first preferences' : ''}
+					</span>
+					{#each (lead?.shares ?? []).slice(0, lead?.kind === 'fp' ? 3 : 2) as sh (sh.id)}
 						{@const c = candidate(r.slug, sh.id)}
 						<span class="winner">
 							<i style:background={partyColor(c?.partyCode ?? 'OTH')}></i>
 							{c?.partyCode} {c?.name} · {sh.pct.toFixed(1)}% ({fmt.format(sh.votes)})
 						</span>
 					{/each}
+					{#if compare && compare.metric !== 'changed'}
+						{@const prev = matchBooth(hover.b, r.slug, compare.prev.booths)}
+						{@const sw = prev
+							? swingBetween(compare.metric, prev.result.fp, compare.prev.results[r.slug], r.fp, data.results[r.slug])
+							: null}
+						<span class="muted small">
+							{sw == null
+								? `No matching ${compare.prev.year} booth`
+								: `${compare.metric} first-preference swing since ${compare.prev.year}: ${signed(sw)} pts`}
+						</span>
+					{/if}
 				{/each}
 			{:else if hover.kind === 'district'}
 				<strong>{hover.p.district_name}</strong>
@@ -708,25 +777,55 @@
 			{/if}
 			{#if hover.kind === 'suburb' && view === 'suburbs'}
 				{#if hoverPiece}
-					<span class="muted small">Election-day 2CP · {hoverPiece.booths.length} booth{hoverPiece.booths.length > 1 ? 's' : ''}</span>
-					{#each tcpShares(hoverPiece.tcp) as sh (sh.id)}
+					{@const lead = leadOf(hoverPiece.tcp, hoverPiece.fp, hoverPiece.tcpComplete)}
+					<span class="muted small">
+						Election-day {lead?.kind === 'fp' ? 'first preferences' : '2CP'} · {hoverPiece.booths.length} booth{hoverPiece.booths.length > 1 ? 's' : ''}
+					</span>
+					{#each (lead?.shares ?? []).slice(0, lead?.kind === 'fp' ? 3 : 2) as sh (sh.id)}
 						{@const c = candidate(hoverPiece.slug, sh.id)}
 						<span class="winner">
 							<i style:background={partyColor(c?.partyCode ?? 'OTH')}></i>
 							{c?.partyCode} {c?.name} · {sh.pct.toFixed(1)}%
 						</span>
 					{/each}
+					{#if compare && compare.metric !== 'changed'}
+						{@const sw = pieceSwing(hoverPiece.slug, hoverPiece.suburb_id)}
+						<span class="muted small">
+							{sw == null
+								? `No booth here in ${compare.prev.year}`
+								: `${compare.metric} first-preference swing since ${compare.prev.year}: ${signed(sw)} pts`}
+						</span>
+					{/if}
 				{:else}
 					<span class="muted small">No election-day booth in this part of the suburb</span>
 				{/if}
 			{:else if hoverResult && (hover.kind === 'district' || hover.kind === 'suburb')}
 				{@const w = winnerOf(hoverResult)}
+				{@const live = hoverResult.live}
 				{#if w}
 					<span class="winner">
 						<i style:background={partyColor(w.partyCode)}></i>
-						{w.partyCode} · {w.name} · {hoverResult.tcp[0].pct.toFixed(1)}% 2CP
+						{live && !live.declared ? 'Leading: ' : ''}{w.partyCode} · {w.name}
+						{#if hoverResult.tcp[0]}· {hoverResult.tcp[0].pct.toFixed(1)}% 2CP{/if}
 					</span>
-					<span class="muted">{fmt.format(hoverResult.formal)} formal votes</span>
+					<span class="muted">
+						{fmt.format(hoverResult.formal)} formal votes{live?.turnoutPct != null ? ` · ${live.turnoutPct}% of enrolment counted` : ''}
+					</span>
+				{/if}
+				{#if compare && hover.kind === 'district'}
+					{@const before = winnerOf(compare.prev.results[hover.p.slug])}
+					{#if compare.metric === 'changed'}
+						<span class="muted small">
+							{compare.prev.year}: {before?.partyCode}{w && before && w.partyCode !== before.partyCode
+								? ` → ${live && !live.declared ? 'leading' : 'won'} by ${PARTY_LABELS[w.partyCode]}`
+								: ' · no change'}
+						</span>
+					{:else}
+						{@const sw = districtSwing(hover.p.slug)}
+						<span class="muted small">
+							{compare.metric} first-preference swing since {compare.prev.year}: {sw == null ? 'n/a' : `${signed(sw)} pts`}
+						</span>
+					{/if}
 				{/if}
 			{/if}
 		</div>

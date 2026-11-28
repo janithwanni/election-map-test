@@ -1,10 +1,16 @@
 <script lang="ts">
-	import type { ElectionData, PartyCode } from '#lib/data/types.ts';
-	import { fmt, partyColor, PARTY_LABELS } from '#lib/data/parties.ts';
-	import { boothPairDiffers, pieceKey, tcpShares } from '#lib/data/booths.ts';
+	import type { ElectionData, PartyCode, YearData } from '#lib/data/types.ts';
+	import { fmt, partyColor, PARTY_LABELS, type CompareMetric } from '#lib/data/parties.ts';
+	import { addParties, boothFormal, boothPairDiffers, byParty, leadOf, partySwings, pieceKey } from '#lib/data/booths.ts';
+	import PartySwing from './PartySwing.svelte';
 
-	type Props = { data: ElectionData; suburbId: string; onclear: () => void };
-	let { data, suburbId, onclear }: Props = $props();
+	type Props = {
+		data: ElectionData;
+		suburbId: string;
+		compare?: { metric: CompareMetric; prev: YearData; max?: number } | null;
+		onclear: () => void;
+	};
+	let { data, suburbId, compare = null, onclear }: Props = $props();
 
 	// Every district this suburb falls in, with that piece's booth results (if any)
 	const parts = $derived(
@@ -32,6 +38,19 @@
 		return { total, rows: [...m.entries()].map(([code, v]) => ({ code, v, pct: (v / total) * 100 })).sort((a, b) => b.v - a.v) };
 	});
 	const boothCount = $derived(parts.reduce((a, p) => a + (p.piece?.booths.length ?? 0), 0));
+
+	// Compare: first preferences by party at the suburb's booths in each election
+	const swings = $derived.by(() => {
+		if (!compare) return null;
+		const before = new Map<PartyCode, number>();
+		const after = new Map<PartyCode, number>();
+		for (const { d, piece } of parts) {
+			const prev = compare.prev.pieceResults.get(pieceKey(d.slug, suburbId));
+			addParties(before, byParty(prev?.fp, compare.prev.results[d.slug]));
+			addParties(after, byParty(piece?.fp, data.results[d.slug]));
+		}
+		return before.size && after.size ? partySwings(before, after) : null;
+	});
 </script>
 
 <section class="suburb">
@@ -59,29 +78,36 @@
 					{#if share < 0.98}<span class="muted">{Math.round(share * 100)}% of suburb's area</span>{/if}
 				</div>
 				{#if piece}
-					{@const shares = tcpShares(piece.tcp)}
-					<div class="tcp-bar" role="img" aria-label="Two-candidate preferred at booths in {name}, {d.name}">
-						{#each shares as sh (sh.id)}
-							{@const c = result.candidates.find((x) => x.id === sh.id)}
-							<span style:width="{sh.pct}%" style:background={partyColor(c?.partyCode ?? 'OTH')}>
-								<em>{c?.partyCode} {sh.pct.toFixed(1)}%</em>
-							</span>
-						{/each}
-						<i class="majority"></i>
-					</div>
-					<div class="muted small">
-						{shares.map((sh) => result.candidates.find((x) => x.id === sh.id)?.name).join(' v ')}
-						{#if boothPairDiffers(result, piece.tcp)}· booth count used a different pair from the final distribution{/if}
-					</div>
+					{@const lead = leadOf(piece.tcp, piece.fp, piece.tcpComplete)}
+					{#if lead?.kind === 'tcp'}
+						<div class="tcp-bar" role="img" aria-label="Two-candidate preferred at booths in {name}, {d.name}">
+							{#each lead.shares as sh (sh.id)}
+								{@const c = result.candidates.find((x) => x.id === sh.id)}
+								<span style:width="{sh.pct}%" style:background={partyColor(c?.partyCode ?? 'OTH')}>
+									<em>{c?.partyCode} {sh.pct.toFixed(1)}%</em>
+								</span>
+							{/each}
+							<i class="majority"></i>
+						</div>
+						<div class="muted small">
+							{lead.shares.map((sh) => result.candidates.find((x) => x.id === sh.id)?.name).join(' v ')}
+							{#if boothPairDiffers(result, piece.tcp)}· booth count used a different pair from the final distribution{/if}
+						</div>
+					{:else if lead}
+						{@const top = result.candidates.find((x) => x.id === lead.shares[0].id)}
+						<div class="muted small">
+							No 2CP count at these booths yet. First-preference leader: <b>{top?.name}</b> ({top?.partyCode}) {lead.shares[0].pct.toFixed(1)}%
+						</div>
+					{/if}
 					<ul class="booths">
 						{#each piece.booths as { booth, result: r } (booth.name)}
-							{@const bs = tcpShares(r.tcp)}
-							{@const lead = result.candidates.find((x) => x.id === bs[0].id)}
+							{@const bl = leadOf(r.tcp, r.fp)}
+							{@const top = bl ? result.candidates.find((x) => x.id === bl.shares[0].id) : undefined}
 							<li>
-								<span class="dot" style:background={partyColor(lead?.partyCode ?? 'OTH')}></span>
+								<span class="dot" style:background={partyColor(top?.partyCode ?? 'OTH')}></span>
 								<span class="bname" title={booth.venue}>{booth.name}</span>
-								<span class="num">{lead?.partyCode} {bs[0].pct.toFixed(0)}%</span>
-								<span class="num muted">{fmt.format(bs.reduce((a, b) => a + b.votes, 0))}</span>
+								<span class="num">{top?.partyCode} {bl?.shares[0].pct.toFixed(0)}%{bl?.kind === 'fp' ? '*' : ''}</span>
+								<span class="num muted">{fmt.format(boothFormal(r))}</span>
 							</li>
 						{/each}
 					</ul>
@@ -91,7 +117,10 @@
 			</div>
 		{/each}
 
-		{#if partyFp.rows.length}
+		{#if swings && compare}
+			<h4>First preferences by party <span class="muted">({compare.prev.year} v {data.year}, booths in {name})</span></h4>
+			<PartySwing rows={swings} before={compare.prev.year} after={data.year} />
+		{:else if partyFp.rows.length}
 			<h4>First preferences by party <span class="muted">(all booths in {name})</span></h4>
 			<ul class="fp">
 				{#each partyFp.rows as row (row.code)}

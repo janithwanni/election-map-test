@@ -9,6 +9,16 @@
   Cache-Control: public, max-age=86400, stale-while-revalidate=604800
   Access-Control-Allow-Origin: *
 
+# The 2026 count is live and re-published during counting: keep it fresh.
+# "! Cache-Control" removes the one-day rule above for these files.
+/data/results-2026.json
+  ! Cache-Control
+  Cache-Control: public, max-age=60, stale-while-revalidate=300
+
+/data/booths-2026.json
+  ! Cache-Control
+  Cache-Control: public, max-age=60, stale-while-revalidate=300
+
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin

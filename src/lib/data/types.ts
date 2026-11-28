@@ -26,7 +26,7 @@ export type IndexEntry = {
 	suburbs: { id: string; name: string; share: number }[];
 };
 
-export type PartyCode = 'ALP' | 'LIB' | 'NAT' | 'GRN' | 'IND' | 'LDP' | 'OTH';
+export type PartyCode = 'ALP' | 'LIB' | 'NAT' | 'GRN' | 'ONP' | 'IND' | 'LDP' | 'OTH';
 
 export type Candidate = {
 	id: string;
@@ -52,12 +52,32 @@ export type DistrictResult = {
 	informal: number | null;
 	candidates: Candidate[];
 	rounds: Round[];
-	/** Final two candidates, winner first */
+	/** Final two candidates, winner first. Provisional counts: the 2CP counted so far (may be empty) */
 	tcp: { id: string; votes: number; pct: number }[];
+	/** Elected member; for a provisional count, the declared or leading candidate */
 	winner: string;
 	majorityOnPrimaries: boolean;
-	/** 'indicative' = VEC's post-election full distribution, used where the official count stopped early */
-	source: 'official' | 'indicative';
+	/**
+	 * 'indicative' = VEC's post-election full distribution, used where the official count stopped early.
+	 * 'provisional' = live election-night count: first preferences and a partial 2CP only.
+	 */
+	source: 'official' | 'indicative' | 'provisional';
+	/** Count status for a provisional result */
+	live?: { updated: string; declared: boolean; turnoutPct: number | null; tcpVotes: number };
+};
+
+export type Year = 2022 | 2026;
+export const YEARS: Year[] = [2022, 2026];
+
+/** One election's results, booths and booth-by-suburb totals (the geometry is shared) */
+export type YearData = {
+	year: Year;
+	results: Record<string, DistrictResult>;
+	booths: Booth[];
+	/** Keyed `${slug}|${suburb_id}` */
+	pieceResults: Map<string, PieceResult>;
+	/** Provisional counts: when the data was built and VEC's latest update time */
+	meta?: { generated: string; latestUpdate: string | null };
 };
 
 export type ElectionData = {
@@ -68,9 +88,13 @@ export type ElectionData = {
 	results: Record<string, DistrictResult>;
 	railLines: FeatureCollection<LineString | MultiLineString, RailLineProps>;
 	stations: FeatureCollection<Point, StationProps>;
+	/** The year being shown (copied from `years[year]`) */
+	year: Year;
 	booths: Booth[];
 	/** Keyed `${slug}|${suburb_id}` */
 	pieceResults: Map<string, PieceResult>;
+	meta?: YearData['meta'];
+	years: Record<Year, YearData>;
 };
 
 // ---- Rail ---------------------------------------------------------------------------
@@ -80,7 +104,8 @@ export type StationProps = { name: string; kind: 'metro' | 'regional' | 'both' }
 // ---- Booths (election-day voting centres) ------------------------------------------
 export type BoothDistrictResult = {
 	slug: string;
-	/** Two-candidate-preferred votes keyed by candidate id (the pair VEC counted at booths) */
+	/** Two-candidate-preferred votes keyed by candidate id (the pair VEC counted at booths). Empty while
+	 *  a provisional booth has first preferences only */
 	tcp: Record<string, number>;
 	/** First preferences keyed by candidate id (null for Narracan's supplementary election) */
 	fp: Record<string, number> | null;
@@ -95,6 +120,8 @@ export type Booth = {
 	venue: string;
 	lon: number;
 	lat: number;
+	/** Placed at the centre of its suburb (location not known exactly) */
+	approx?: boolean;
 	suburb_id: string | null;
 	suburb_name: string | null;
 	results: BoothDistrictResult[];
@@ -107,5 +134,10 @@ export type PieceResult = {
 	booths: { booth: Booth; result: BoothDistrictResult }[];
 	tcp: Record<string, number>;
 	fp: Record<string, number> | null;
+	/** 2CP votes summed over the booths that have a 2CP count */
 	formal: number;
+	/** Formal first-preference votes summed over all its booths */
+	fpFormal: number;
+	/** Every booth in the piece has a 2CP count (so `tcp` covers the whole piece) */
+	tcpComplete: boolean;
 };

@@ -1,20 +1,31 @@
 <script lang="ts">
-	import type { DistrictResult, PartyCode } from '#lib/data/types.ts';
+	import type { ElectionData, PartyCode, YearData } from '#lib/data/types.ts';
 	import type { ResultsView } from '#lib/map/ElectionMap.svelte';
-	import { PARTY_COLORS, PARTY_LABELS, winnerOf } from '#lib/data/parties.ts';
+	import {
+		PARTY_COLORS,
+		PARTY_LABELS,
+		SWING_AGAINST,
+		SWING_MAX,
+		winnerOf,
+		type CompareMetric
+	} from '#lib/data/parties.ts';
 	import { interpolateRgb } from 'd3-interpolate';
 
 	type Props = {
-		results: Record<string, DistrictResult>;
+		data: ElectionData;
 		view: ResultsView;
 		showRail: boolean;
+		compare?: { metric: CompareMetric; prev: YearData; max?: number } | null;
 		/** Start collapsed behind a "Legend" button (mobile) */
 		collapsible?: boolean;
 	};
-	let { results, view, showRail, collapsible = false }: Props = $props();
+	let { data, view, showRail, compare = null, collapsible = false }: Props = $props();
 
 	let open = $state(false);
 	const expanded = $derived(!collapsible || open);
+	const results = $derived(data.results);
+	const provisional = $derived(Object.values(results).some((r) => r.source === 'provisional'));
+	const declared = $derived(Object.values(results).filter((r) => r.live?.declared).length);
 
 	const seats = $derived.by(() => {
 		const m = new Map<PartyCode, number>();
@@ -24,17 +35,52 @@
 		}
 		return [...m.entries()].sort((a, b) => b[1] - a[1]);
 	});
+	// Seats changing hands: gains by the new holder's party, each with where they came from
+	const changes = $derived.by(() => {
+		if (!compare) return null;
+		const gains = new Map<PartyCode, Map<PartyCode, number>>();
+		let retained = 0;
+		for (const [slug, r] of Object.entries(results)) {
+			const a = winnerOf(r)?.partyCode;
+			const b = winnerOf(compare.prev.results[slug])?.partyCode;
+			if (!a || !b) continue;
+			if (a === b) {
+				retained++;
+				continue;
+			}
+			const from = gains.get(a) ?? new Map<PartyCode, number>();
+			from.set(b, (from.get(b) ?? 0) + 1);
+			gains.set(a, from);
+		}
+		const rows = [...gains.entries()]
+			.map(([code, from]) => ({
+				code,
+				n: [...from.values()].reduce((x, y) => x + y, 0),
+				from: [...from.entries()].sort((x, y) => y[1] - x[1])
+			}))
+			.sort((x, y) => y.n - x.n);
+		return { rows, retained };
+	});
 	// Independents can lead individual booths/suburbs even where they didn't win the seat
 	const parties = $derived<PartyCode[]>(
-		view === 'districts' ? seats.map(([c]) => c) : ['ALP', 'LIB', 'NAT', 'GRN', 'IND']
+		view === 'districts' ? seats.map(([c]) => c) : ['ALP', 'LIB', 'NAT', 'GRN', 'ONP', 'IND']
 	);
 	const ramp = (code: PartyCode) =>
 		`linear-gradient(90deg, ${interpolateRgb('#eef0f2', PARTY_COLORS[code])(0.25)}, ${PARTY_COLORS[code]})`;
-	const TITLES: Record<ResultsView, string> = {
-		districts: 'Seats won · 2022',
-		suburbs: 'Suburb lead · election-day booths',
-		booths: 'Booth lead · election day'
-	};
+	// Retained seats are pale tints of their party (as drawn by changedFill)
+	const retainedRamp = `linear-gradient(90deg, ${(['ALP', 'LIB', 'NAT', 'GRN'] as PartyCode[])
+		.map((c) => interpolateRgb('#eef0f2', PARTY_COLORS[c])(0.22))
+		.join(', ')})`;
+	const swingRamp = (code: PartyCode) =>
+		`linear-gradient(90deg, ${SWING_AGAINST}, #eef0f2 50%, ${PARTY_COLORS[code]})`;
+	const title = $derived.by(() => {
+		if (compare?.metric === 'changed')
+			return `Seats ${provisional ? 'changing hands (leading)' : 'gained'} · ${compare.prev.year} → ${data.year}`;
+		if (compare) return `Swing to ${PARTY_LABELS[compare.metric as PartyCode]} · ${compare.prev.year} → ${data.year}`;
+		if (view === 'districts') return provisional ? `Leading · ${data.year} (provisional)` : `Seats won · ${data.year}`;
+		if (view === 'suburbs') return `Suburb lead · election-day booths · ${data.year}`;
+		return `Booth lead · election day · ${data.year}`;
+	});
 </script>
 
 {#if !expanded}
@@ -42,38 +88,95 @@
 {:else}
 	<div class="legend">
 		<div class="title">
-			<span>{TITLES[view]}</span>
+			<span>{title}</span>
 			{#if collapsible}<button class="hide" onclick={() => (open = false)} aria-label="Hide legend">×</button>{/if}
 		</div>
-		<ul>
-			{#each parties as code (code)}
+		{#if compare?.metric === 'changed' && changes}
+			<ul>
+				{#each changes.rows as row (row.code)}
+					<li>
+						<span class="ramp" style:background={PARTY_COLORS[row.code]}></span>
+						<span>
+							{PARTY_LABELS[row.code]}
+							<span class="muted">· from {row.from.map(([c, n]) => `${c} ${n}`).join(', ')}</span>
+						</span>
+						<b>{row.n}</b>
+					</li>
+				{:else}
+					<li><span></span><span class="muted">No seats changing hands</span></li>
+				{/each}
 				<li>
-					<span class="ramp" style:background={ramp(code)}></span>
-					<span>{PARTY_LABELS[code]} <span class="muted">{code}</span></span>
-					{#if view === 'districts'}<b>{seats.find(([c]) => c === code)?.[1]}</b>{/if}
+					<span class="ramp" style:background={retainedRamp}></span>
+					<span class="muted">Same party as {compare.prev.year} (pale)</span>
+					<b>{changes.retained}</b>
 				</li>
-			{/each}
-			{#if view === 'suburbs'}
+			</ul>
+			{#if provisional}
+				<p class="note muted">
+					Based on who is leading the provisional count ({declared} of 88 seats declared). Seats can still change as
+					postal and early votes are counted.
+				</p>
+			{/if}
+		{:else if compare}
+			{@const code = compare.metric as PartyCode}
+			<span class="ramp wide" style:background={swingRamp(code)}></span>
+			{@const max = compare.max ?? SWING_MAX}
+			<div class="scale muted"><span>−{max} pts</span><span>no change</span><span>+{max} pts</span></div>
+			<p class="note muted">
+				Change in {PARTY_LABELS[code]}'s share of first preferences since {compare.prev.year}.
+				{#if view === 'districts'}
+					{data.year} figures are the votes counted so far.
+				{:else if view === 'suburbs'}
+					Election-day booths in each suburb, both years.
+				{:else}
+					Each {data.year} booth against the same voting centre in {compare.prev.year}; unmatched booths are grey.
+				{/if}
+			</p>
+			<ul>
 				<li>
 					<span class="ramp" style:background="var(--no-data)"></span>
-					<span class="muted">No booth in this suburb piece</span>
+					<span class="muted">No result to compare</span>
 				</li>
+			</ul>
+		{:else}
+			<ul>
+				{#each parties as code (code)}
+					<li>
+						<span class="ramp" style:background={ramp(code)}></span>
+						<span>{PARTY_LABELS[code]} <span class="muted">{code}</span></span>
+						{#if view === 'districts'}<b>{seats.find(([c]) => c === code)?.[1]}</b>{/if}
+					</li>
+				{/each}
+				{#if view === 'suburbs'}
+					<li>
+						<span class="ramp" style:background="var(--no-data)"></span>
+						<span class="muted">No booth in this suburb piece</span>
+					</li>
+				{/if}
+			</ul>
+			<div class="scale muted"><span>50%</span><span>2CP share of leader</span><span>75%+</span></div>
+			{#if provisional && view === 'districts'}
+				<p class="note muted">
+					{declared} of 88 seats declared. Others show who leads the 2CP counted so far (or first preferences where no
+					2CP is in yet).
+				</p>
+			{:else if provisional}
+				<p class="note muted">Booths without a 2CP count yet are shaded by their first-preference leader.</p>
 			{/if}
-		</ul>
-		<div class="scale muted"><span>50%</span><span>2CP share of leader</span><span>75%+</span></div>
-		{#if view === 'suburbs'}
-			<p class="note muted">
-				Adds up election-day votes at the booths inside each suburb (split by district). Early and postal votes
-				can't be placed on the map, so they're left out — about half of all votes.
-			</p>
-		{:else if view === 'booths'}
-			<p class="note muted">
-				<svg width="26" height="12" aria-hidden="true">
-					<rect x="2" y="3" width="6" height="6" transform="rotate(45 5 6)" class="booth" />
-					<rect x="14" y="1" width="9" height="9" transform="rotate(45 18.5 5.5)" class="booth" />
-				</svg>
-				Each voting centre; bigger = more votes. Election-day votes only.
-			</p>
+			{#if view === 'suburbs'}
+				<p class="note muted">
+					Adds up election-day votes at the booths inside each suburb (split by district). Early and postal votes
+					can't be placed on the map, so they're left out — about half of all votes.
+				</p>
+			{:else if view === 'booths'}
+				<p class="note muted">
+					<svg width="26" height="12" aria-hidden="true">
+						<rect x="2" y="3" width="6" height="6" transform="rotate(45 5 6)" class="booth" />
+						<rect x="14" y="1" width="9" height="9" transform="rotate(45 18.5 5.5)" class="booth" />
+					</svg>
+					Each voting centre; bigger = more votes. Election-day votes only.
+				</p>
+			{/if}
 		{/if}
 		{#if showRail}
 			<ul class="symbols">
@@ -153,6 +256,10 @@
 	.ramp {
 		height: 10px;
 		border-radius: 2px;
+	}
+	.ramp.wide {
+		display: block;
+		margin-top: 4px;
 	}
 	.scale {
 		display: flex;

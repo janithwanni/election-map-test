@@ -1,6 +1,6 @@
-# Victorian State Election 2022 — district & suburb map
+# Victorian State Elections 2022 & 2026 — district & suburb map
 
-An interactive map of Victoria's 88 Legislative Assembly districts (2021 redivision, used at the 2022 election). Clicking a district shows the suburbs inside it, **clipped to the district boundary**, along with the full **distribution of preferences**.
+An interactive map of Victoria's 88 Legislative Assembly districts (2021 redivision, used at the 2022 and 2026 elections). It shows the 2026 count (provisional on election night), the final 2022 results, and a **Compare** mode for what changed. Clicking a district shows the suburbs inside it, **clipped to the district boundary**, along with the full **distribution of preferences**.
 
 Built with SvelteKit (Svelte 5), D3 (`d3-geo`, `d3-zoom`) and TopoJSON. It builds as a static site.
 
@@ -13,9 +13,19 @@ npm run data         # build static/data/*.json from data/raw/ (needs GDAL's ogr
 npm run dev
 ```
 
+**Updating the 2026 count** (election night and the days after): `npm run data:live` re-downloads every district's live results from VEC and rebuilds `results-2026.json` and `booths-2026.json`. Then redeploy (`npm run deploy`). The deployed site caches these two files for only 60 seconds (`static/_headers`).
+
 The generated files in `static/data/` are small (about 2 MB in total). Commit them if you don't want every developer to run the fetch.
 
 ## Features
+
+**Election: 2022 · 2026 · Compare.** Chooses the results shown. 2026 is the default. The choice is kept in the URL (`?year=2022`, `?year=compare&swing=GRN`).
+
+- **2026 (provisional):** while VEC is counting, each seat is coloured by the candidate *leading* the 2CP counted so far, or the first-preference leader where no 2CP count is in yet. The toolbar shows VEC's latest update time, and each district shows how much of its enrolment has been counted and whether it has been declared. The distribution of preferences appears once VEC publishes it.
+- **Compare (2022 → 2026):** "Colour by" picks
+  - *Seats changing hands* (districts view): seats where the 2026 leader's party differs from the 2022 winner's, in full colour; others pale.
+  - *Swing to <party>* (every view): change in the party's share of first preferences, shown in the party's colour for a swing towards it and slate for a swing against. The scale fits the data (95th-percentile district swing, rounded up to 5 points). In the suburbs view both years use election-day booths in each suburb. In the booths view each 2026 booth is compared with the same voting centre in 2022 (matched by name, else within 300 m).
+  - The district panel adds a 2022 → 2026 section: who held the seat and who leads now, the 2CP swing when the final pair is the same parties, and first preferences by party in both years. Suburb and booth cards show the same table.
 
 **Results by: Districts · Suburbs · Booths.** The switch at the top changes both the map colouring and the side panel. The choice is kept in the URL (`/district/brunswick?view=booths`).
 
@@ -59,10 +69,12 @@ npm run cf:preview    # run the production build locally under the Cloudflare ru
 |---|---|
 | `scripts/fetch-geo.mjs` | Downloads Vicmap Admin **Lower House districts** (`STATE_ASSEMBLY_2022`) and **Locality polygons** from the Vicmap Admin ArcGIS FeatureServer as GeoJSON |
 | `scripts/fetch-results.mjs` | Downloads VEC 2022 district result pages, the official distribution-of-preferences pages, and VEC's *indicative full distributions* (xls/xlsx) |
-| `scripts/build-geo.mjs` | Uses mapshaper to snap the layers, `-union` them into a flat mosaic, drop slivers smaller than 2,000 m² and fill the gaps they leave, rebuild the district outlines by dissolving the pieces, simplify, and write **one TopoJSON with shared arcs**, so suburb and district edges line up exactly. Validates 88 districts and area coverage |
+| `scripts/build-geo.mjs` | Uses mapshaper to snap the layers and `-union` them into a flat mosaic. It then merges boundary slivers (see below), rebuilds the district outlines by dissolving the pieces, simplifies, and writes **one TopoJSON with shared arcs**, so suburb and district edges line up exactly. Validates 88 districts and area coverage (each within 1% of the official area) |
 | `scripts/fetch-rail.mjs` | Streams the Department of Transport *Public Transport Lines and Stops* GeoJSON (every mode, about 500 MB) |
 | `scripts/build-rail.mjs` | Filters to metro and V/Line trains with `ogr2ogr`, merges platform stops into 320 stations, and dissolves thousands of GTFS trip shapes into one simplified path per line. Writes `rail.topo.json` (about 0.2 MB) |
 | `scripts/build-booths.mjs` | Joins VEC's per-booth 2CP pages, first preferences by polling place, and the 2022 voting-centre locations file (lat/long). Places each booth in its suburb using the full-detail locality polygons, then checks that booth 2CP totals add up to each district's ordinary-vote total. Writes `booths-2022.json` |
+| `scripts/fetch-results-2026.mjs` | Downloads VEC's live 2026 district pages, first preferences by voting centre, the 2CP-by-voting-centre spreadsheets and the 2026 voting locations. Re-downloads everything on each run (`--cached` to skip files on disk) |
+| `scripts/build-results-2026.mjs` | Builds `results-2026.json` (first preferences, 2CP counted so far, leading/declared candidate, count status) and `booths-2026.json` (booths that have reported). Places 2026 booths using the 2022 voting-centre coordinates (matched by name, then venue). The 2026 locations file has no coordinates, so a booth at a new venue is placed at the centre of the suburb in its address and flagged `approx` |
 | `scripts/build-results.mjs` | Parses first preferences, parties, enrolment and every distribution count into `results-2022.json`. Validates that each count sums to the formal vote, that two candidates remain at the end, that the 2CP leader is the elected member, and that every district joins to the geometry |
 
 Outputs in `static/data/`:
@@ -75,6 +87,15 @@ Outputs in `static/data/`:
 
 Tuning: set `SIMPLIFY` to change detail, e.g. `SIMPLIFY=15% npm run data:geo`. The default is 8%.
 
+### Boundary slivers
+
+The district and locality layers were digitised separately. Where a district boundary is meant to follow a suburb boundary (a road, a river), the two lines can sit tens of metres apart, and the overlay produces long thin strips. One example is a 40 m strip of West Melbourne along the Yarra that fell "in" Albert Park. A piece counts as a sliver if it is smaller than 2,000 m², or if it is a thin strip holding a tiny share of its suburb: under 30 m wide and under 5% of the suburb, or under 45 m wide and under 1%. Each sliver is merged into a neighbour, preferring:
+
+1. **The same suburb across the district line.** The district edge moves onto the suburb edge, so suburbs aren't split by noise.
+2. **Otherwise, the same district.** The suburb edge moves onto the district edge.
+
+Wider strips are kept. A 40–50 m strip is often a real row of house lots: the Camberwell houses on the south side of Toorak Rd are in Ashwood district, while the rest of Camberwell is in Hawthorn. Run with `DEBUG_SLIVERS=1` to list every merge over 20,000 m².
+
 ### Notes on results by suburb
 
 VEC doesn't publish results by suburb, so suburb figures are an approximation built from booths:
@@ -83,11 +104,19 @@ VEC doesn't publish results by suburb, so suburb figures are an approximation bu
 - **Booth results show where people voted, not where they live.** A booth also draws voters from neighbouring suburbs.
 - **Results are grouped by suburb piece** (the part of a suburb inside one district), not by whole suburb. A suburb split between, say, an ALP-v-GRN district and an ALP-v-LIB district can't sensibly have one combined 2CP. First preferences, though, are also summed **by party** across the whole suburb.
 - About 1,070 of 5,648 suburb pieces contain a booth. The rest show as "no booth", mostly small rural localities and slivers of split suburbs.
-- 31 booth results come from shared booths whose venue sits just outside the district they're reported for. These aren't attributed to a suburb.
+- 41 booth results (2022) come from shared booths whose venue sits just outside the district they're reported for. These aren't attributed to a suburb.
 - In Hawthorn, Kew, Mulgrave and Shepparton, VEC's booth-level 2CP count used a different pair of candidates from the final distribution. The panel notes this.
 - Narracan's booths have 2CP results but no first preferences, because of its supplementary election.
 
-### Notes on the results data
+### Notes on the 2026 provisional count
+
+- VEC publishes first preferences and an indicative 2CP count on election night; the distribution of preferences comes later. Until a seat is declared, "winner" means the candidate leading the 2CP counted so far.
+- Early in the count most counted votes are election-day and postal votes, which can lean differently from the final result. 2026 vote shares and district-level swings are labelled "counted so far".
+- VEC's 2CP-by-voting-centre pages were down on election night. Booth 2CP comes from VEC's 2CP spreadsheet where it has been filled in. Booths and suburbs without a 2CP count are shaded by their first-preference leader and marked `*` in the lists.
+- Booth tables sometimes give a hyphenated surname cut at the hyphen ("MURPHY" for "MURPHY-GINGER, Faith"). The parser accepts a unique surname prefix.
+- One Nation (`ONP`) has its own colour from 2026. The Libertarian Party (formerly Liberal Democrats, `LDP`) is now purple, so it isn't confused with One Nation's orange.
+
+### Notes on the 2022 results data
 
 - In 39 districts the official count stopped early. Either the winner had an absolute majority on first preferences (10 seats), or a winner emerged with three or more candidates still in. For these seats the app uses **VEC's indicative full distribution**, so every district shows its count down to the final two. The panel labels these seats.
 - **Narracan** uses the January 2023 supplementary election, because the 2022 poll there failed.
@@ -96,9 +125,9 @@ VEC doesn't publish results by suburb, so suburb figures are an approximation bu
 ## Code map
 
 ```
-src/lib/data/      types, loader (TopoJSON → GeoJSON), party colours, booth → suburb aggregation (booths.ts)
+src/lib/data/      types, loader (TopoJSON → GeoJSON, both years), party colours and swing scales, booth → suburb aggregation, booth matching and party swings (booths.ts)
 src/lib/map/ElectionMap.svelte   D3 projection + zoom; districts, clipped suburb pieces, labels, tooltip
-src/lib/ui/        DistrictPanel, SuburbResults, PreferenceFlow, Search, Legend
+src/lib/ui/        DistrictPanel, SuburbResults, BoothResults, PartySwing (2022 v 2026 table), PreferenceFlow, Search, Legend
 src/routes/        +layout.svelte holds the app; /district/[slug] selects a district
 ```
 

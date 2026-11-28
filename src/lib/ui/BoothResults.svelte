@@ -1,10 +1,16 @@
 <script lang="ts">
-	import type { ElectionData } from '#lib/data/types.ts';
-	import { fmt, partyColor } from '#lib/data/parties.ts';
-	import { boothPairDiffers, tcpShares } from '#lib/data/booths.ts';
+	import type { ElectionData, YearData } from '#lib/data/types.ts';
+	import { fmt, partyColor, type CompareMetric } from '#lib/data/parties.ts';
+	import { boothFormal, boothPairDiffers, byParty, matchBooth, partySwings, tcpShares } from '#lib/data/booths.ts';
+	import PartySwing from './PartySwing.svelte';
 
-	type Props = { data: ElectionData; boothIndex: number; onclear: () => void };
-	let { data, boothIndex, onclear }: Props = $props();
+	type Props = {
+		data: ElectionData;
+		boothIndex: number;
+		compare?: { metric: CompareMetric; prev: YearData; max?: number } | null;
+		onclear: () => void;
+	};
+	let { data, boothIndex, compare = null, onclear }: Props = $props();
 
 	const booth = $derived(data.booths[boothIndex]);
 </script>
@@ -16,17 +22,21 @@
 	</header>
 	<p class="muted small">
 		{booth.venue}{booth.suburb_name ? `, ${booth.suburb_name}` : ''} · election-day votes only
+		{#if booth.approx}<br />Shown at the centre of {booth.suburb_name ?? 'its suburb'}: exact location not known.{/if}
 	</p>
 
 	{#each booth.results as r (r.slug)}
 		{@const result = data.results[r.slug]}
 		{@const shares = tcpShares(r.tcp)}
 		{@const byId = new Map(result.candidates.map((c) => [c.id, c]))}
-		{@const formal = shares.reduce((a, x) => a + x.votes, 0)}
+		{@const formal = boothFormal(r)}
 		<div class="part">
 			{#if booth.results.length > 1}
 				<div class="part-head"><b>{data.indexBySlug.get(r.slug)?.name} District</b></div>
 			{/if}
+			{#if !shares.length}
+				<p class="muted small">No 2CP count for this booth yet.</p>
+			{:else}
 			<div class="tcp-bar" role="img" aria-label="Two-candidate preferred at {booth.name}">
 				{#each shares as sh (sh.id)}
 					{@const c = byId.get(sh.id)}
@@ -40,7 +50,21 @@
 				{shares.map((sh) => `${byId.get(sh.id)?.name} ${fmt.format(sh.votes)}`).join(' · ')}
 				{#if boothPairDiffers(result, r.tcp)}<br />Booth count used a different pair from the final distribution.{/if}
 			</div>
+			{/if}
 
+			{#if compare && r.fp}
+				{@const prev = matchBooth(booth, r.slug, compare.prev.booths)}
+				{#if prev?.result.fp}
+					<h4>First preferences by party <span class="muted">· v {compare.prev.year} at {prev.booth.name}</span></h4>
+					<PartySwing
+						rows={partySwings(byParty(prev.result.fp, compare.prev.results[r.slug]), byParty(r.fp, result))}
+						before={compare.prev.year}
+						after={data.year}
+					/>
+				{:else}
+					<p class="muted small">No matching {compare.prev.year} voting centre to compare with.</p>
+				{/if}
+			{/if}
 			{#if r.fp}
 				{@const fpTotal = Object.values(r.fp).reduce((a, b) => a + b, 0)}
 				<h4>First preferences</h4>

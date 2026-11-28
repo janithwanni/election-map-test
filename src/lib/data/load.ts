@@ -8,6 +8,7 @@ import type {
 	DistrictResult,
 	ElectionData,
 	IndexEntry,
+	YearData,
 	RailLineProps,
 	StationProps,
 	SuburbPieceProps
@@ -24,7 +25,7 @@ export async function loadElectionData(fetchFn: Fetch, url: (file: string) => st
 		return res.json();
 	};
 
-	const [topo, index, results, rail, boothData] = await Promise.all([
+	const [topo, index, results2022, rail, booths2022, live2026, booths2026] = await Promise.all([
 		get<Topology<{ districts: GeometryCollection<DistrictProps>; suburbPieces: GeometryCollection<SuburbPieceProps> }>>(
 			'vic-2022.topo.json'
 		),
@@ -33,20 +34,42 @@ export async function loadElectionData(fetchFn: Fetch, url: (file: string) => st
 		get<Topology<{ lines: GeometryCollection<RailLineProps>; stations: GeometryCollection<StationProps> }>>(
 			'rail.topo.json'
 		),
-		get<{ booths: Booth[] }>('booths-2022.json')
+		get<{ booths: Booth[] }>('booths-2022.json'),
+		get<{ meta: YearData['meta']; results: Record<string, DistrictResult> }>('results-2026.json'),
+		get<{ booths: Booth[] }>('booths-2026.json')
 	]);
+
+	const years: ElectionData['years'] = {
+		2022: {
+			year: 2022,
+			results: results2022,
+			booths: booths2022.booths,
+			pieceResults: aggregateBooths(booths2022.booths)
+		},
+		2026: {
+			year: 2026,
+			results: live2026.results,
+			booths: booths2026.booths,
+			pieceResults: aggregateBooths(booths2026.booths),
+			meta: live2026.meta
+		}
+	};
 
 	return {
 		districts: fixWinding(feature(topo, topo.objects.districts) as ElectionData['districts']),
 		pieces: fixWinding(feature(topo, topo.objects.suburbPieces) as ElectionData['pieces']),
 		index,
 		indexBySlug: new Map(index.map((d) => [d.slug, d])),
-		results,
 		railLines: feature(rail, rail.objects.lines) as ElectionData['railLines'],
 		stations: feature(rail, rail.objects.stations) as ElectionData['stations'],
-		booths: boothData.booths,
-		pieceResults: aggregateBooths(boothData.booths)
+		...years[2026],
+		years
 	};
+}
+
+/** The same data, showing another year's results */
+export function withYear(data: ElectionData, year: YearData['year']): ElectionData {
+	return data.year === year ? data : { ...data, ...data.years[year] };
 }
 
 /**

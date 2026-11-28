@@ -1,9 +1,19 @@
 <script lang="ts">
-	import type { DistrictResult, ElectionData, IndexEntry } from '#lib/data/types.ts';
+	import type { DistrictResult, ElectionData, IndexEntry, YearData } from '#lib/data/types.ts';
 	import type { ResultsView } from '#lib/map/ElectionMap.svelte';
-	import { fmt, partyColor } from '#lib/data/parties.ts';
-	import { boothPairDiffers, districtBoothTotal, pieceKey, tcpShares } from '#lib/data/booths.ts';
+	import { fmt, partyColor, PARTY_LABELS, signed, winnerOf, type CompareMetric } from '#lib/data/parties.ts';
+	import {
+		boothFormal,
+		boothPairDiffers,
+		byParty,
+		districtBoothTotal,
+		leadOf,
+		partySwings,
+		pieceKey,
+		type Share
+	} from '#lib/data/booths.ts';
 	import PreferenceFlow from './PreferenceFlow.svelte';
+	import PartySwing from './PartySwing.svelte';
 	import SuburbResults from './SuburbResults.svelte';
 	import BoothResults from './BoothResults.svelte';
 
@@ -12,6 +22,7 @@
 		data: ElectionData;
 		result: DistrictResult | undefined;
 		view: ResultsView;
+		compare?: { metric: CompareMetric; prev: YearData; max?: number } | null;
 		highlightSuburb: string | null;
 		selectedBooth: number | null;
 		onselectsuburb: (id: string | null) => void;
@@ -23,6 +34,7 @@
 		data,
 		result,
 		view,
+		compare = null,
 		highlightSuburb,
 		selectedBooth,
 		onselectsuburb,
@@ -50,36 +62,53 @@
 		if ((highlightSuburb || selectedBooth != null) && panelEl) panelEl.scrollTo({ top: 0, behavior: 'smooth' });
 	});
 
+	const live = $derived(result?.live);
+	const provisional = $derived(result?.source === 'provisional');
+
+	// ---- Compare: the same district in the earlier election --------------------------
+	const prevResult = $derived(compare?.prev.results[district.slug]);
+	const swings = $derived(
+		compare && result && prevResult
+			? partySwings(byParty(prevResult.rounds[0].totals, prevResult), byParty(result.rounds[0].totals, result))
+			: []
+	);
+
 	// ---- Suburbs view: election-day booth totals for each suburb piece in this district --
+	// Each row leads on 2CP where every booth has a 2CP count, otherwise on first preferences
 	const suburbRows = $derived(
 		main
 			.map((s) => ({ s, piece: data.pieceResults.get(pieceKey(district.slug, s.id)) }))
 			.filter((r) => r.piece)
-			.map((r) => ({ ...r, shares: tcpShares(r.piece!.tcp) }))
+			.map((r) => ({ ...r, lead: leadOf(r.piece!.tcp, r.piece!.fp, r.piece!.tcpComplete) }))
+			.filter((r) => r.lead)
 	);
 	const boothVotes = $derived(districtBoothTotal(data.booths, district.slug));
-	const mappedVotes = $derived(suburbRows.reduce((a, r) => a + r.piece!.formal, 0));
+	const mappedVotes = $derived(suburbRows.reduce((a, r) => a + (r.piece!.fpFormal || r.piece!.formal), 0));
 
 	// ---- Booths view: every booth that reported for this district ----------------------
 	const boothRows = $derived(
 		data.booths
 			.map((b, i) => ({ b, i, r: b.results.find((x) => x.slug === district.slug) }))
 			.filter((x) => x.r)
-			.map((x) => ({ ...x, shares: tcpShares(x.r!.tcp) }))
+			.map((x) => ({ ...x, lead: leadOf(x.r!.tcp, x.r!.fp) }))
+			.filter((x) => x.lead)
 	);
-	const pairDiffers = $derived(!!result && boothRows.length > 0 && boothPairDiffers(result, boothRows[0].r!.tcp));
+	const pairDiffers = $derived(!!result && boothRows.some((x) => boothPairDiffers(result, x.r!.tcp)));
+	const anyFpOnly = $derived(
+		(view === 'suburbs' ? suburbRows : boothRows).some((x) => x.lead?.kind === 'fp')
+	);
 
 	let sortBy = $state<'name' | 'lead'>('lead');
-	const leaderShare = (shares: { id: string; pct: number }[]) =>
-		shares.find((x) => x.id === result?.tcp[0].id)?.pct ?? 0;
+	const leaderShare = (lead: { shares: Share[] } | null) =>
+		lead?.shares.find((x) => x.id === (result?.tcp[0]?.id ?? result?.winner))?.pct ?? 0;
 	const sortedSuburbs = $derived(
 		[...suburbRows].sort((a, b) =>
-			sortBy === 'name' ? a.s.name.localeCompare(b.s.name) : leaderShare(b.shares) - leaderShare(a.shares)
+			sortBy === 'name' ? a.s.name.localeCompare(b.s.name) : leaderShare(b.lead) - leaderShare(a.lead)
 		)
 	);
 	const sortedBooths = $derived(
 		[...boothRows].sort((a, b) =>
-			sortBy === 'name' ? a.b.name.localeCompare(b.b.name) : leaderShare(b.shares) - leaderShare(a.shares)
+			sortBy === 'name' ? a.b.name.localeCompare(b.b.name) : leaderShare(b.lead) - leaderShare(a.lead)
 		)
 	);
 	// Order the bar segments as in the district's final 2CP (winner on the left)
@@ -89,14 +118,24 @@
 		);
 </script>
 
-{#snippet tcpBar(shares: { id: string; pct: number }[], label: string)}
-	<span class="bar" role="img" aria-label="{label}: {shares.map((x) => `${byId.get(x.id)?.partyCode} ${x.pct.toFixed(1)}%`).join(', ')}">
-		{#each ordered(shares) as sh (sh.id)}
-			<span style:width="{sh.pct}%" style:background={partyColor(byId.get(sh.id)?.partyCode ?? 'OTH')}></span>
-		{/each}
-		<i class="majority"></i>
-	</span>
-	<span class="num">{byId.get(shares[0].id)?.partyCode} {shares[0].pct.toFixed(0)}%</span>
+{#snippet tcpBar(lead: { kind: 'tcp' | 'fp'; shares: Share[] }, label: string)}
+	{#if lead.kind === 'tcp'}
+		<span class="bar" role="img" aria-label="{label}: {lead.shares.map((x) => `${byId.get(x.id)?.partyCode} ${x.pct.toFixed(1)}%`).join(', ')}">
+			{#each ordered(lead.shares) as sh (sh.id)}
+				<span style:width="{sh.pct}%" style:background={partyColor(byId.get(sh.id)?.partyCode ?? 'OTH')}></span>
+			{/each}
+			<i class="majority"></i>
+		</span>
+		<span class="num">{byId.get(lead.shares[0].id)?.partyCode} {lead.shares[0].pct.toFixed(0)}%</span>
+	{:else}
+		<!-- First preferences only (no 2CP count yet): stacked bar of every candidate -->
+		<span class="bar fp-only" role="img" aria-label="{label}, first preferences: {lead.shares.slice(0, 3).map((x) => `${byId.get(x.id)?.partyCode} ${x.pct.toFixed(1)}%`).join(', ')}">
+			{#each lead.shares.filter((x) => x.pct >= 1) as sh (sh.id)}
+				<span style:width="{sh.pct}%" style:background={partyColor(byId.get(sh.id)?.partyCode ?? 'OTH')}></span>
+			{/each}
+		</span>
+		<span class="num" title="First preferences (no 2CP count yet)">{byId.get(lead.shares[0].id)?.partyCode} {lead.shares[0].pct.toFixed(0)}%*</span>
+	{/if}
 {/snippet}
 
 {#snippet sortToggle()}
@@ -111,17 +150,94 @@
 			Election-day votes only: {fmt.format(boothVotes)} of {fmt.format(result.formal)} formal votes
 			({Math.round((boothVotes / result.formal) * 100)}%). Early, postal and absent votes are reported only for the whole district.
 			{#if pairDiffers}VEC's booth count used a different candidate pair from the final distribution here.{/if}
+			{#if anyFpOnly}* First preferences: VEC hasn't published a 2CP count for these booths yet.{/if}
 		</p>
 	{/if}
 {/snippet}
 
+{#snippet liveStatus()}
+	{#if live}
+		<p class="status" class:declared={live.declared}>
+			<b>{live.declared ? 'Declared' : 'Provisional count'}</b>
+			{#if live.turnoutPct != null}· {live.turnoutPct}% of enrolment counted{/if}
+			{#if live.updated}<span class="muted"> · VEC update {live.updated.replace(/^\w+, /, '')}</span>{/if}
+		</p>
+	{/if}
+{/snippet}
+
+{#snippet compareSection()}
+	{#if compare && result && prevResult}
+		{@const before = winnerOf(prevResult)}
+		{@const after = winnerOf(result)}
+		{@const changed = before && after && before.partyCode !== after.partyCode}
+		<section class="compare">
+			<h3>{compare.prev.year} → {data.year}</h3>
+			<div class="holders">
+				<div>
+					<span class="muted small">{compare.prev.year} elected</span>
+					<span><span class="swatch" style:background={partyColor(before?.partyCode ?? 'OTH')}></span>
+						<b>{before?.name}</b> <span class="muted">{before?.partyCode}</span></span>
+					<span class="muted small">{prevResult.tcp[0]?.pct.toFixed(1)}% 2CP v {prevResult.candidates.find((c) => c.id === prevResult.tcp[1]?.id)?.partyCode}</span>
+				</div>
+				<span class="arrow" aria-hidden="true">→</span>
+				<div>
+					<span class="muted small">{data.year} {live && !live.declared ? 'leading' : 'elected'}</span>
+					<span><span class="swatch" style:background={partyColor(after?.partyCode ?? 'OTH')}></span>
+						<b>{after?.name}</b> <span class="muted">{after?.partyCode}</span></span>
+					<span class="muted small">
+						{#if result.tcp.length === 2}
+							{result.tcp[0].pct.toFixed(1)}% 2CP v {byId.get(result.tcp[1].id)?.partyCode}
+						{:else}
+							no 2CP count yet
+						{/if}
+					</span>
+				</div>
+			</div>
+			<p class="verdict" class:changed>
+				{#if changed}
+					<b>{PARTY_LABELS[after!.partyCode]} {live && !live.declared ? 'ahead' : 'gain'}</b> from {PARTY_LABELS[before!.partyCode]}
+				{:else}
+					{PARTY_LABELS[after?.partyCode ?? 'OTH']} {live && !live.declared ? 'ahead' : 'retain'}
+				{/if}
+				{#if result.tcp.length === 2 && prevResult.tcp.length === 2}
+					{@const samePair =
+						result.tcp.map((t) => byId.get(t.id)?.partyCode).sort().join() ===
+						prevResult.tcp.map((t) => prevResult.candidates.find((c) => c.id === t.id)?.partyCode).sort().join()}
+					{#if samePair}
+						{@const code = byId.get(result.tcp[0].id)?.partyCode}
+						{@const prevPct = prevResult.tcp.find((t) => prevResult.candidates.find((c) => c.id === t.id)?.partyCode === code)?.pct ?? 0}
+						· 2CP swing to {code} {signed(result.tcp[0].pct - prevPct)} pts
+					{/if}
+				{/if}
+			</p>
+			<h4>First preferences by party</h4>
+			<PartySwing rows={swings} before={compare.prev.year} after={data.year} />
+			{#if provisional}
+				<p class="muted small">
+					{data.year} figures are the votes counted so far; early-counted votes can lean differently from the final
+					result.
+				</p>
+			{/if}
+		</section>
+	{/if}
+{/snippet}
+
 {#snippet districtResults()}
-	{#if result}
+	{#if result && result.tcp.length < 2}
+		<section>
+			<h3>Two-candidate preferred</h3>
+			<p class="muted small">
+				VEC hasn't published a 2CP count for this district yet.
+				{#if winnerOf(result)}Leading on first preferences: <b>{winnerOf(result)?.name}</b> ({winnerOf(result)?.party}).{/if}
+			</p>
+		</section>
+	{/if}
+	{#if result && result.tcp.length >= 2}
 		{@const [a, b] = result.tcp}
 		{@const ca = byId.get(a.id)!}
 		{@const cb = byId.get(b.id)!}
 		<section>
-			<h3>{view === 'districts' ? 'Two-candidate preferred' : 'District result · two-candidate preferred'}</h3>
+			<h3>{view === 'districts' ? 'Two-candidate preferred' : 'District result · two-candidate preferred'}{provisional ? ' (counted so far)' : ''}</h3>
 			<div class="tcp-names">
 				<span><b>{ca.name}</b> <span class="muted">{ca.partyCode}</span></span>
 				<span class="right"><b>{cb.name}</b> <span class="muted">{cb.partyCode}</span></span>
@@ -136,14 +252,17 @@
 				<span class="right">{fmt.format(b.votes)} votes</span>
 			</div>
 			<p class="muted small">
-				Elected: <b>{byId.get(result.winner)?.name}</b> ({byId.get(result.winner)?.party}) ·
-				margin {(a.pct - 50).toFixed(1)} pts · {fmt.format(result.formal)} formal votes{#if result.enrolment}
-					· enrolment {fmt.format(result.enrolment)}{/if}
+				{live && !live.declared ? 'Leading' : 'Elected'}: <b>{byId.get(result.winner)?.name}</b> ({byId.get(result.winner)?.party}) ·
+				margin {(a.pct - 50).toFixed(1)} pts · {fmt.format(provisional ? a.votes + b.votes : result.formal)}
+				{provisional ? '2CP votes counted' : 'formal votes'}{#if result.enrolment}
+					{' '}· enrolment {fmt.format(result.enrolment)}{/if}
 			</p>
 		</section>
+	{/if}
+	{#if result}
 
 		<section>
-			<h3>First preferences</h3>
+			<h3>First preferences{provisional ? ` · ${fmt.format(result.formal)} counted` : ''}</h3>
 			<ul class="fp">
 				{#each firstPrefs as { c, votes } (c.id)}
 					<li>
@@ -157,7 +276,15 @@
 		</section>
 
 		<section>
-			<PreferenceFlow {result} />
+			{#if result.rounds.length > 1}
+				<PreferenceFlow {result} />
+			{:else}
+				<h3>Distribution of preferences</h3>
+				<p class="muted small">
+					VEC publishes the full distribution of preferences after counting finishes. Until then the 2CP above is
+					VEC's indicative count.
+				</p>
+			{/if}
 		</section>
 	{/if}
 {/snippet}
@@ -170,13 +297,18 @@
 		</div>
 		<button class="close" onclick={onclose} aria-label="Close district panel">×</button>
 	</header>
+	{@render liveStatus()}
+	{#if !result}
+		<p class="muted small">No {data.year} results for this district yet.</p>
+	{/if}
 
 	{#if view === 'districts'}
-		<!-- District view: the full district result, as before -->
+		<!-- District view: the full district result (and, comparing, what changed) -->
+		{@render compareSection()}
 		{@render districtResults()}
 	{:else if view === 'suburbs'}
 		{#if highlightSuburb}
-			<SuburbResults {data} suburbId={highlightSuburb} onclear={() => onselectsuburb(null)} />
+			<SuburbResults {data} {compare} suburbId={highlightSuburb} onclear={() => onselectsuburb(null)} />
 		{/if}
 		{#if result}
 			<section>
@@ -186,16 +318,17 @@
 				</div>
 				{#if suburbRows.length}
 					<ul class="rows">
-						{#each sortedSuburbs as { s, piece, shares } (s.id)}
+						{#each sortedSuburbs as { s, piece, lead } (s.id)}
 							<li>
 								<button class="sname" class:active={s.id === highlightSuburb} onclick={() => onselectsuburb(s.id)}>{s.name}</button>
-								{@render tcpBar(shares, s.name)}
-								<span class="num muted" title="{piece!.booths.length} booth(s)">{fmt.format(piece!.formal)}</span>
+								{@render tcpBar(lead!, s.name)}
+								<span class="num muted" title="{piece!.booths.length} booth(s)">{fmt.format(lead!.kind === 'fp' ? piece!.fpFormal : piece!.formal)}</span>
 							</li>
 						{/each}
 					</ul>
 					<p class="muted small">
-						2CP at booths inside each suburb (left = {byId.get(result.tcp[0].id)?.partyCode}). Suburbs listed cover
+						{anyFpOnly ? 'Leader at the booths inside each suburb' : '2CP at booths inside each suburb'}{#if result.tcp[0] && !anyFpOnly}{' '}(left
+							= {byId.get(result.tcp[0].id)?.partyCode}){/if}. Suburbs listed cover
 						{fmt.format(mappedVotes)} of the district's {fmt.format(boothVotes)} election-day votes.
 					</p>
 					{@render coverageNote()}
@@ -206,8 +339,8 @@
 		{/if}
 		{@render districtResults()}
 	{:else}
-		{#if selectedBooth != null}
-			<BoothResults {data} boothIndex={selectedBooth} onclear={() => onselectbooth(null)} />
+		{#if selectedBooth != null && data.booths[selectedBooth]}
+			<BoothResults {data} {compare} boothIndex={selectedBooth} onclear={() => onselectbooth(null)} />
 		{/if}
 		{#if result}
 			<section>
@@ -215,12 +348,15 @@
 					<h3>Booths <span class="muted">({boothRows.length})</span></h3>
 					{@render sortToggle()}
 				</div>
+				{#if provisional && !boothRows.length}
+					<p class="muted small">No booths have reported for this district yet.</p>
+				{/if}
 				<ul class="rows">
-					{#each sortedBooths as { b, i, r, shares } (i)}
+					{#each sortedBooths as { b, i, r, lead } (i)}
 						<li>
 							<button class="sname" class:active={i === selectedBooth} title={b.venue} onclick={() => onselectbooth(i)}>{b.name}</button>
-							{@render tcpBar(shares, b.name)}
-							<span class="num muted">{fmt.format(Object.values(r!.tcp).reduce((x, y) => x + y, 0))}</span>
+							{@render tcpBar(lead!, b.name)}
+							<span class="num muted">{fmt.format(boothFormal(r!))}</span>
 						</li>
 					{/each}
 				</ul>
@@ -368,6 +504,7 @@
 	.num {
 		text-align: right;
 		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
 	}
 	.mini {
 		height: 6px;
@@ -402,7 +539,7 @@
 	}
 	.rows li {
 		display: grid;
-		grid-template-columns: 110px 1fr 58px 48px;
+		grid-template-columns: 104px 1fr 66px 44px;
 		gap: 8px;
 		align-items: center;
 		font-size: 12px;
@@ -462,5 +599,63 @@
 	}
 	details {
 		margin-top: 8px;
+	}
+	h4 {
+		margin: 12px 0 6px;
+		font-size: 13px;
+	}
+	.status {
+		margin: 8px 0 0;
+		padding: 6px 10px;
+		border-radius: 6px;
+		background: var(--track);
+		font-size: 12px;
+	}
+	.status b {
+		color: #b3192d;
+	}
+	.status.declared b {
+		color: var(--ink);
+	}
+	.holders {
+		display: grid;
+		grid-template-columns: 1fr auto 1fr;
+		gap: 8px;
+		align-items: center;
+		font-size: 13px;
+	}
+	.holders > div {
+		display: grid;
+		gap: 2px;
+		min-width: 0;
+	}
+	.holders b {
+		white-space: nowrap;
+	}
+	.arrow {
+		color: var(--ink-2);
+		font-size: 18px;
+	}
+	.holders .swatch {
+		display: inline-block;
+		vertical-align: -1px;
+		margin-right: 4px;
+	}
+	.verdict {
+		margin-top: 10px;
+		font-size: 13px;
+	}
+	.verdict.changed b {
+		color: var(--ink);
+		background: #ffd54a;
+		padding: 0 4px;
+		border-radius: 3px;
+		color: #222;
+	}
+	.bar.fp-only span {
+		border-radius: 0;
+	}
+	.bar.fp-only {
+		gap: 1px;
 	}
 </style>

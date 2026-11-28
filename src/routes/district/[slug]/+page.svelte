@@ -4,4 +4,4 @@
 </script>
 
 <!-- The map and panels live in +layout.svelte; this route only selects a district via its slug -->
-<svelte:head><title>{name} District · Victorian State Election 2022</title></svelte:head>
+<svelte:head><title>{name} District · Victorian State Election 2026</title></svelte:head>
