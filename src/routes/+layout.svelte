@@ -1,20 +1,67 @@
 <script lang="ts">
 	import favicon from '#lib/assets/favicon.svg';
 	import { goto } from '$app/navigation';
-	import { resolve } from '$app/paths';
+	import { asset, resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import ElectionMap, { type ResultsView } from '#lib/map/ElectionMap.svelte';
 	import DistrictPanel from '#lib/ui/DistrictPanel.svelte';
 	import Search from '#lib/ui/Search.svelte';
 	import Legend from '#lib/ui/Legend.svelte';
-	import { withYear } from '#lib/data/load.ts';
+	import { refreshLive2026, withLive2026, withYear } from '#lib/data/load.ts';
 	import { PARTY_LABELS, swingScale, type CompareMetric } from '#lib/data/parties.ts';
 	import { byParty, partyPct } from '#lib/data/booths.ts';
-	import type { PartyCode } from '#lib/data/types.ts';
+	import type { PartyCode, YearData } from '#lib/data/types.ts';
 	import type { LayoutProps } from './$types';
 
 	let { data, children }: LayoutProps = $props();
-	const election = $derived(data.election);
+
+	// ---- Live 2026 count: re-check every minute while the tab is visible and seats are undeclared ----
+	const POLL_MS = 60_000;
+	let live2026 = $state<YearData | null>(null);
+	let justUpdated = $state(false);
+	const election = $derived(live2026 ? withLive2026(data.election, live2026) : data.election);
+	$effect(() => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let busy = false;
+		const allDeclared = () => Object.values(election.years[2026].results).every((r) => r.live?.declared);
+		async function check() {
+			clearTimeout(timer);
+			if (document.visibilityState === 'visible' && !busy && !allDeclared()) {
+				busy = true;
+				try {
+					const fresh = await refreshLive2026(
+						fetch,
+						(file) => asset(`data/${file}` as Parameters<typeof asset>[0]),
+						election.years[2026].meta
+					);
+					if (fresh) applyLive(fresh);
+				} catch {
+					// Offline or mid-deploy: try again next time
+				} finally {
+					busy = false;
+				}
+			}
+			timer = setTimeout(check, POLL_MS);
+		}
+		const onVisible = () => document.visibilityState === 'visible' && check();
+		timer = setTimeout(check, POLL_MS);
+		document.addEventListener('visibilitychange', onVisible);
+		return () => {
+			clearTimeout(timer);
+			document.removeEventListener('visibilitychange', onVisible);
+		};
+	});
+	function applyLive(fresh: YearData) {
+		// Booth indices change as booths report: keep the selected booth by name
+		if (selectedBooth != null && mode !== '2022') {
+			const name = election.years[2026].booths[selectedBooth]?.name;
+			const i = fresh.booths.findIndex((b) => b.name === name);
+			selectedBooth = i >= 0 ? i : null;
+		}
+		live2026 = fresh;
+		justUpdated = true;
+		setTimeout(() => (justUpdated = false), 6000);
+	}
 
 	const VIEWS: { id: ResultsView; label: string; hint: string }[] = [
 		{ id: 'districts', label: 'Districts', hint: 'Result in each electoral district' },
@@ -48,6 +95,14 @@
 		const m = page.url.searchParams.get('swing')?.toUpperCase();
 		return m && (SWING_PARTIES as string[]).includes(m) ? (m as PartyCode) : 'changed';
 	});
+	/** "Grey out early counts": seats under this % counted are left uncoloured (`?counted=20`) */
+	const COUNT_STEPS = [10, 20, 30, 40, 50, 60, 70];
+	const minCountedParam = $derived.by<number | null>(() => {
+		const n = Number(page.url.searchParams.get('counted'));
+		return COUNT_STEPS.includes(n) ? n : null;
+	});
+	const minCounted = $derived(mode !== '2022' && view === 'districts' ? minCountedParam : null);
+	let lastThreshold = $state(20);
 	const metric = $derived<CompareMetric>(view !== 'districts' && metricParam === 'changed' ? 'ALP' : metricParam);
 
 	// The results shown: 2022, or the 2026 count (also the "after" side of a comparison)
@@ -97,12 +152,19 @@
 		return () => mq.removeEventListener('change', on);
 	});
 
-	function href(slug: string | null, v: ResultsView = view, m: Mode = mode, met: CompareMetric = metricParam) {
+	function href(
+		slug: string | null,
+		v: ResultsView = view,
+		m: Mode = mode,
+		met: CompareMetric = metricParam,
+		counted: number | null = minCountedParam
+	) {
 		const path = slug ? resolve('/district/[slug]', { slug }) : resolve('/');
 		const q = new URLSearchParams();
 		if (v !== 'districts') q.set('view', v);
 		if (m !== '2026') q.set('year', m);
 		if (m === 'compare' && met !== 'changed') q.set('swing', met);
+		if (counted != null) q.set('counted', String(counted));
 		const qs = q.toString();
 		return qs ? `${path}?${qs}` : path;
 	}
@@ -121,6 +183,11 @@
 
 	function setMetric(met: CompareMetric) {
 		goto(href(selectedSlug, view, mode, met), { reset: false, replace: true });
+	}
+
+	function setMinCounted(n: number | null) {
+		lastThreshold = n ?? minCountedParam ?? lastThreshold;
+		goto(href(selectedSlug, view, mode, metricParam, n), { reset: false, replace: true });
 	}
 
 	function selectDistrict(slug: string | null) {
@@ -183,8 +250,14 @@
 				<span>Results map</span>
 			</h1>
 			{#if live}
-				<span class="live" title="VEC's provisional count, last updated {live.latestUpdate}">
-					<i></i>Provisional count{liveTime ? ` · VEC ${liveTime}${liveDay ? ` ${liveDay}` : ''}` : ''}
+				<span
+					class="live"
+					class:fresh={justUpdated}
+					title="VEC's provisional count, last updated {live.latestUpdate}. This page checks for new results every minute."
+				>
+					<i></i>{justUpdated ? 'New results' : 'Provisional count'}{liveTime
+						? ` · VEC ${liveTime}${liveDay ? ` ${liveDay}` : ''}`
+						: ''}
 				</span>
 			{/if}
 			<button
@@ -255,6 +328,33 @@
 			<label title={view === 'suburbs' ? 'Always on in the suburbs view' : ''}>
 				<input type="checkbox" bind:checked={showAllSuburbs} disabled={view === 'suburbs'} /> All suburb boundaries
 			</label>
+			{#if mode !== '2022'}
+				<span
+					class="counted"
+					title={view === 'districts'
+						? 'Leave seats uncoloured until enough of the vote has been counted (declared seats are always coloured)'
+						: 'Applies to the districts view'}
+				>
+					<label>
+						<input
+							type="checkbox"
+							checked={minCountedParam != null}
+							disabled={view !== 'districts'}
+							onchange={(e) => setMinCounted(e.currentTarget.checked ? lastThreshold : null)}
+						/>
+						Grey out seats under
+					</label>
+					<select
+						aria-label="Minimum share of enrolment counted"
+						value={minCountedParam ?? lastThreshold}
+						disabled={view !== 'districts'}
+						onchange={(e) => setMinCounted(Number(e.currentTarget.value))}
+					>
+						{#each COUNT_STEPS as n (n)}<option value={n}>{n}%</option>{/each}
+					</select>
+					<span>counted</span>
+				</span>
+			{/if}
 		</div>
 	</header>
 
@@ -263,6 +363,7 @@
 			bind:this={map}
 			data={shown}
 			{compare}
+			{minCounted}
 			{selectedSlug}
 			{highlightSuburb}
 			{showAllSuburbs}
@@ -276,7 +377,7 @@
 			onreset={resetView}
 		/>
 		<div class="legend-pos" class:raised={!!selected}>
-			<Legend data={shown} {view} {showRail} {compare} collapsible={isMobile} />
+			<Legend data={shown} {view} {showRail} {compare} {minCounted} collapsible={isMobile} />
 		</div>
 		{#if !selected}
 			<p class="hint">
@@ -426,6 +527,32 @@
 		border-radius: 50%;
 		background: #d7263d;
 		box-shadow: 0 0 0 3px rgba(215, 38, 61, 0.18);
+	}
+	.live.fresh {
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.live.fresh i {
+		animation: pulse 1s ease-in-out 3;
+	}
+	@keyframes pulse {
+		50% {
+			box-shadow: 0 0 0 7px rgba(215, 38, 61, 0);
+		}
+	}
+	.counted {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+	}
+	.counted select {
+		font: inherit;
+		font-size: 13px;
+		padding: 3px 4px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--surface);
+		color: var(--ink);
 	}
 	.metric {
 		display: flex;
@@ -627,6 +754,17 @@
 			width: 100%;
 			min-height: 36px;
 			font-size: 14px;
+		}
+		.counted {
+			width: 100%;
+			font-size: 14px;
+		}
+		.counted label {
+			width: auto;
+		}
+		.counted select {
+			font-size: 16px;
+			min-height: 36px;
 		}
 		.controls input[type='checkbox'] {
 			width: 18px;

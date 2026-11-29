@@ -20,7 +20,9 @@
 		pieceFill,
 		signed,
 		swingFill,
+		underCounted,
 		winnerOf,
+		NO_DATA,
 		PARTY_LABELS,
 		type CompareMetric
 	} from '#lib/data/parties.ts';
@@ -37,6 +39,8 @@
 		selectedBooth: number | null;
 		/** Compare with an earlier election: colour by seats changing hands or one party's swing */
 		compare?: { metric: CompareMetric; prev: YearData; max?: number } | null;
+		/** Districts view: leave provisional seats with less than this % of enrolment counted uncoloured */
+		minCounted?: number | null;
 		/** Pixels covered at the bottom of the map (mobile bottom sheet); zooms centre above it */
 		bottomInset?: number;
 		onselectdistrict: (slug: string | null) => void;
@@ -54,6 +58,7 @@
 		showRail,
 		selectedBooth,
 		compare = null,
+		minCounted = null,
 		bottomInset = 0,
 		onselectdistrict,
 		onselectsuburb,
@@ -197,6 +202,7 @@
 			districts.map((d) => {
 				const slug = d.p.slug;
 				if (view !== 'districts') return [slug, 'var(--map-land)'];
+				if (underCounted(data.results[slug], minCounted)) return [slug, NO_DATA];
 				if (!compare) return [slug, marginFill(data.results[slug])];
 				if (compare.metric === 'changed') return [slug, changedFill(compare.prev.results[slug], data.results[slug])];
 				return [slug, swingFill(compare.metric, districtSwing(slug), compare.max)];
@@ -811,6 +817,9 @@
 					<span class="muted">
 						{fmt.format(hoverResult.formal)} formal votes{live?.turnoutPct != null ? ` · ${live.turnoutPct}% of enrolment counted` : ''}
 					</span>
+					{#if hover.kind === 'district' && view === 'districts' && underCounted(hoverResult, minCounted)}
+						<span class="muted small">Not coloured: under {minCounted}% counted</span>
+					{/if}
 				{/if}
 				{#if compare && hover.kind === 'district'}
 					{@const before = winnerOf(compare.prev.results[hover.p.slug])}

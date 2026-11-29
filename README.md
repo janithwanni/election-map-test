@@ -15,6 +15,8 @@ npm run dev
 
 **Updating the 2026 count** (election night and the days after): `npm run data:live` re-downloads every district's live results from VEC and rebuilds `results-2026.json` and `booths-2026.json`. Then redeploy (`npm run deploy`). The deployed site caches these two files for only 60 seconds (`static/_headers`).
 
+**Automatic updates:** `npm run live` does both on a loop: every 10 minutes (`-- --every=5` to change) it re-fetches the count and redeploys only if a result changed, stopping once all 88 seats are declared (`-- --no-deploy` just refreshes `static/data`). Keep it running in a terminal on a machine logged in to Wrangler. Open pages check `results-2026.json` every minute while the tab is visible and redraw in place when there's a new count, without losing the selected district or zoom.
+
 The generated files in `static/data/` are small (about 2 MB in total). Commit them if you don't want every developer to run the fetch.
 
 ## Features
@@ -22,6 +24,7 @@ The generated files in `static/data/` are small (about 2 MB in total). Commit th
 **Election: 2022 · 2026 · Compare.** Chooses the results shown. 2026 is the default. The choice is kept in the URL (`?year=2022`, `?year=compare&swing=GRN`).
 
 - **2026 (provisional):** while VEC is counting, each seat is coloured by the candidate *leading* the 2CP counted so far, or the first-preference leader where no 2CP count is in yet. The toolbar shows VEC's latest update time, and each district shows how much of its enrolment has been counted and whether it has been declared. The distribution of preferences appears once VEC publishes it.
+  - *Grey out seats under N% counted* (Options, districts view): leaves undeclared seats with less than N% of enrolment counted uncoloured, so an early lead doesn't look like a result. Kept in the URL (`?counted=20`).
 - **Compare (2022 → 2026):** "Colour by" picks
   - *Seats changing hands* (districts view): seats where the 2026 leader's party differs from the 2022 winner's, in full colour; others pale.
   - *Swing to <party>* (every view): change in the party's share of first preferences, shown in the party's colour for a swing towards it and slate for a swing against. The scale fits the data (95th-percentile district swing, rounded up to 5 points). In the suburbs view both years use election-day booths in each suburb. In the booths view each 2026 booth is compared with the same voting centre in 2022 (matched by name, else within 300 m).

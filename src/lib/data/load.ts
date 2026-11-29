@@ -35,7 +35,7 @@ export async function loadElectionData(fetchFn: Fetch, url: (file: string) => st
 			'rail.topo.json'
 		),
 		get<{ booths: Booth[] }>('booths-2022.json'),
-		get<{ meta: YearData['meta']; results: Record<string, DistrictResult> }>('results-2026.json'),
+		get<LiveFile>('results-2026.json'),
 		get<{ booths: Booth[] }>('booths-2026.json')
 	]);
 
@@ -46,13 +46,7 @@ export async function loadElectionData(fetchFn: Fetch, url: (file: string) => st
 			booths: booths2022.booths,
 			pieceResults: aggregateBooths(booths2022.booths)
 		},
-		2026: {
-			year: 2026,
-			results: live2026.results,
-			booths: booths2026.booths,
-			pieceResults: aggregateBooths(booths2026.booths),
-			meta: live2026.meta
-		}
+		2026: liveYear(live2026, booths2026)
 	};
 
 	return {
@@ -65,6 +59,43 @@ export async function loadElectionData(fetchFn: Fetch, url: (file: string) => st
 		...years[2026],
 		years
 	};
+}
+
+type LiveFile = { meta: NonNullable<YearData['meta']>; results: Record<string, DistrictResult> };
+
+function liveYear(live: LiveFile, booths: { booths: Booth[] }): YearData {
+	return {
+		year: 2026,
+		results: live.results,
+		booths: booths.booths,
+		pieceResults: aggregateBooths(booths.booths),
+		meta: live.meta
+	};
+}
+
+/**
+ * Re-checks the live 2026 count. Returns the new year data, or null if it hasn't changed since `current`
+ * (compared by build time). Bypasses the browser cache so a fresh deploy is picked up within a minute.
+ */
+export async function refreshLive2026(
+	fetchFn: Fetch,
+	url: (file: string) => string,
+	current: YearData['meta']
+): Promise<YearData | null> {
+	const get = async <T>(file: string): Promise<T> => {
+		const res = await fetchFn(url(file), { cache: 'no-cache' });
+		if (!res.ok) throw new Error(`Failed to load ${file} (HTTP ${res.status})`);
+		return res.json();
+	};
+	const live = await get<LiveFile>('results-2026.json');
+	if (current && live.meta.generated === current.generated) return null;
+	return liveYear(live, await get<{ booths: Booth[] }>('booths-2026.json'));
+}
+
+/** The same data with a newer 2026 count swapped in */
+export function withLive2026(data: ElectionData, live: YearData): ElectionData {
+	const years = { ...data.years, 2026: live };
+	return data.year === 2026 ? { ...data, ...live, years } : { ...data, years };
 }
 
 /** The same data, showing another year's results */

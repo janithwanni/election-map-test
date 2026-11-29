@@ -80,6 +80,16 @@ export function shareFill(code: PartyCode, pct: number): string {
 	return interpolateRgb(NEUTRAL, partyColor(code))(mix(pct));
 }
 
+/**
+ * A provisional seat with less than `minCounted` % of its enrolment counted so far (declared seats never
+ * are). Used by the "grey out early counts" option.
+ */
+export function underCounted(result: DistrictResult | undefined, minCounted: number | null | undefined) {
+	const live = result?.live;
+	if (!minCounted || !live || live.declared) return false;
+	return (live.turnoutPct ?? 0) < minCounted;
+}
+
 /** Fill for suburb pieces without a booth */
 export const NO_DATA = 'var(--no-data)';
 

@@ -6,6 +6,7 @@
 		PARTY_LABELS,
 		SWING_AGAINST,
 		SWING_MAX,
+		underCounted,
 		winnerOf,
 		type CompareMetric
 	} from '#lib/data/parties.ts';
@@ -16,16 +17,21 @@
 		view: ResultsView;
 		showRail: boolean;
 		compare?: { metric: CompareMetric; prev: YearData; max?: number } | null;
+		/** Provisional seats under this % counted are drawn uncoloured (districts view) */
+		minCounted?: number | null;
 		/** Start collapsed behind a "Legend" button (mobile) */
 		collapsible?: boolean;
 	};
-	let { data, view, showRail, compare = null, collapsible = false }: Props = $props();
+	let { data, view, showRail, compare = null, minCounted = null, collapsible = false }: Props = $props();
 
 	let open = $state(false);
 	const expanded = $derived(!collapsible || open);
 	const results = $derived(data.results);
 	const provisional = $derived(Object.values(results).some((r) => r.source === 'provisional'));
 	const declared = $derived(Object.values(results).filter((r) => r.live?.declared).length);
+	const hidden = $derived(
+		view === 'districts' ? Object.values(results).filter((r) => underCounted(r, minCounted)).length : 0
+	);
 
 	const seats = $derived.by(() => {
 		const m = new Map<PartyCode, number>();
@@ -83,6 +89,16 @@
 	});
 </script>
 
+{#snippet hiddenRow()}
+	{#if hidden}
+		<li>
+			<span class="ramp" style:background="var(--no-data)"></span>
+			<span class="muted">Under {minCounted}% counted (not coloured)</span>
+			<b>{hidden}</b>
+		</li>
+	{/if}
+{/snippet}
+
 {#if !expanded}
 	<button class="legend-toggle" onclick={() => (open = true)} aria-expanded="false">Legend</button>
 {:else}
@@ -110,6 +126,7 @@
 					<span class="muted">Same party as {compare.prev.year} (pale)</span>
 					<b>{changes.retained}</b>
 				</li>
+				{@render hiddenRow()}
 			</ul>
 			{#if provisional}
 				<p class="note muted">
@@ -137,6 +154,7 @@
 					<span class="ramp" style:background="var(--no-data)"></span>
 					<span class="muted">No result to compare</span>
 				</li>
+				{@render hiddenRow()}
 			</ul>
 		{:else}
 			<ul>
@@ -153,6 +171,7 @@
 						<span class="muted">No booth in this suburb piece</span>
 					</li>
 				{/if}
+				{@render hiddenRow()}
 			</ul>
 			<div class="scale muted"><span>50%</span><span>2CP share of leader</span><span>75%+</span></div>
 			{#if provisional && view === 'districts'}
