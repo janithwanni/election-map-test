@@ -4,7 +4,8 @@
 	import {
 		PARTY_COLORS,
 		PARTY_LABELS,
-		SWING_AGAINST,
+		SWING_NEUTRAL,
+		swingAgainst,
 		SWING_MAX,
 		underCounted,
 		winnerOf,
@@ -78,7 +79,7 @@
 		.map((c) => interpolateRgb('#eef0f2', PARTY_COLORS[c])(0.22))
 		.join(', ')})`;
 	const swingRamp = (code: PartyCode) =>
-		`linear-gradient(90deg, ${SWING_AGAINST}, #eef0f2 50%, ${PARTY_COLORS[code]})`;
+		`linear-gradient(90deg, ${swingAgainst(code)}, ${SWING_NEUTRAL} 50%, ${PARTY_COLORS[code]})`;
 	const title = $derived.by(() => {
 		if (compare?.metric === 'changed')
 			return `Seats ${provisional ? 'changing hands (leading)' : 'gained'} · ${compare.prev.year} → ${data.year}`;

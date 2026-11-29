@@ -2,7 +2,7 @@
 // Deploy: `npm run deploy` (runs the build, then `wrangler deploy`). Preview locally: `npm run cf:preview`.
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "vic-election-map",
+	"name": "election-map-test",
 	"compatibility_date": "2026-11-01",
 	"assets": {
 		"directory": "./build",

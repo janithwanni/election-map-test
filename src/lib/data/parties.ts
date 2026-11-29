@@ -114,20 +114,25 @@ export function changedFill(before: DistrictResult | undefined, after: DistrictR
 export const SWING_MAX = 15;
 /** Steps per side of the diverging swing scale */
 const SWING_STEPS = 6;
-/** "Swing against" pole: a neutral slate, so the party's own hue always means "towards" */
-export const SWING_AGAINST = '#4b5563';
+/**
+ * "Swing against" pole: brown, a hue no party uses, so it never reads as a swing to another party
+ * (or as the grey of "no data"). One Nation's orange is too close to brown, so it gets purple.
+ */
+export const swingAgainst = (code: PartyCode) => (code === 'ONP' ? '#6A3D9A' : '#8C510A');
+/** Midpoint of the swing scale: near-white, distinct from the grey "no data" fill */
+export const SWING_NEUTRAL = '#f7f6f2';
 
 /**
  * Diverging fill for a first-preference swing (percentage points) to one party:
- * towards the party → its colour, against → slate, no change → neutral grey.
+ * towards the party → its colour, against → brown (purple for One Nation), no change → near-white.
  */
 export function swingFill(code: PartyCode, swing: number | null, max = SWING_MAX): string {
 	if (swing == null || !Number.isFinite(swing)) return NO_DATA;
 	const step = max / SWING_STEPS;
 	const q = Math.round(Math.max(-max, Math.min(max, swing)) / step) * step;
 	const t = Math.abs(q) / max;
-	if (t === 0) return NEUTRAL;
-	return interpolateRgb(NEUTRAL, q > 0 ? partyColor(code) : SWING_AGAINST)(0.15 + 0.85 * t);
+	if (t === 0) return SWING_NEUTRAL;
+	return interpolateRgb(SWING_NEUTRAL, q > 0 ? partyColor(code) : swingAgainst(code))(0.15 + 0.85 * t);
 }
 
 /**

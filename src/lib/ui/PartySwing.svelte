@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { SwingRow } from '#lib/data/booths.ts';
-	import { PARTY_LABELS, SWING_AGAINST, partyColor, signed } from '#lib/data/parties.ts';
+	import { PARTY_LABELS, partyColor, swingAgainst, signed } from '#lib/data/parties.ts';
 
 	type Props = {
 		rows: SwingRow[];
@@ -41,7 +41,7 @@
 								class="fill"
 								style:left={r.swing >= 0 ? '50%' : `${50 - (Math.abs(r.swing) / maxSwing) * 50}%`}
 								style:width="{(Math.abs(r.swing) / maxSwing) * 50}%"
-								style:background={r.swing >= 0 ? partyColor(r.code) : SWING_AGAINST}
+								style:background={r.swing >= 0 ? partyColor(r.code) : swingAgainst(r.code)}
 							></span>
 							<i></i>
 						</span>
